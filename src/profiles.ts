@@ -10,8 +10,8 @@ export interface Profile {
   readonly L: number;
 }
 
-export const utf8: Profile = {
-  name: 'utf8',
+export const dense: Profile = {
+  name: 'dense',
   classes: [
     { count: 91, width: 1, ranges: [0x20, 2, 0x23, 25, 0x3d, 31, 0x5d, 3, 0x61, 30] },
     { count: 1888, width: 2, ranges: [0xa0, 1888] },

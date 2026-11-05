@@ -60,8 +60,8 @@ const entries: Entry[] = [
     budget: 300,
   },
   {
-    label: '(d) decode (utf8)',
-    source: "import { decode } from 'utfpack/utf8'; export { decode };",
+    label: '(d) decode (dense)',
+    source: "import { decode } from 'utfpack/dense'; export { decode };",
     budget: 3072,
   },
   {
@@ -71,10 +71,15 @@ const entries: Entry[] = [
   },
 ];
 
-function forbidden(path: string): boolean {
-  return (
-    path.includes('fflate') ||
-    /(^|\/)(engine|frame)(\.|\/|$)/.test(path)
+interface Check {
+  label: string;
+  inputs: Record<string, InputInfo>;
+  forbidden: readonly string[];
+}
+
+function matching(inputs: Record<string, InputInfo>, patterns: readonly string[]): string[] {
+  return Object.keys(inputs).filter((path) =>
+    patterns.some((pattern) => path.includes(pattern)),
   );
 }
 
@@ -103,19 +108,38 @@ async function main(): Promise<void> {
   }
   console.log();
 
-  const badInputs = Object.keys(outcomes[0].inputs).filter(forbidden);
-  const clean = badInputs.length === 0;
-  if (!clean) failed = true;
+  const checks: Check[] = [
+    {
+      label: '(a) no fflate, engine, or frame',
+      inputs: outcomes[0].inputs,
+      forbidden: ['fflate', '/engine', '/frame'],
+    },
+    {
+      label: '(c) no fflate, engine, frame, or base91',
+      inputs: outcomes[2].inputs,
+      forbidden: ['fflate', '/engine', '/frame', '/base91'],
+    },
+    {
+      label: '(d) no fflate or base91',
+      inputs: outcomes[3].inputs,
+      forbidden: ['fflate', '/base91'],
+    },
+  ];
 
   console.log('## Checks');
   console.log();
   console.log('| Check | Measured | Result |');
   console.log('|---|---|---|');
-  console.log(
-    `| (a) inputs contain no fflate, engine, or frame | ${
-      clean ? 'none' : badInputs.join(', ')
-    } | ${clean ? 'PASS' : 'FAIL'} |`,
-  );
+  for (const check of checks) {
+    const bad = matching(check.inputs, check.forbidden);
+    const clean = bad.length === 0;
+    if (!clean) failed = true;
+    console.log(
+      `| ${check.label} | ${clean ? 'none' : bad.join(', ')} | ${
+        clean ? 'PASS' : 'FAIL'
+      } |`,
+    );
+  }
   console.log();
 
   if (failed) process.exitCode = 1;

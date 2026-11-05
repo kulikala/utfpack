@@ -30,7 +30,7 @@ def main():
     rows = [
         ("All Unicode scalar values", positive_root(128, 1920, 61440, 1048576)),
         ("base122 exclusions", positive_root(122, 1920, 61438, 1048576)),
-        ("utfpack `utf8`", positive_root(91, 1888, 61403, 0)),
+        ("utfpack `dense`", positive_root(91, 1888, 61403, 0)),
         ("utfpack `base91`", 91.0),
         ("base122 (7 bits)", 128.0),
         ("base64 (6 bits)", 64.0),

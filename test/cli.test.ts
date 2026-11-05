@@ -11,7 +11,7 @@ import { decodeJSONSync } from '../dist/sync.js';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const BIN = join(ROOT, 'bin', 'utfpack.js');
 const TIMEOUT = 60_000;
-const FORMATS = ['base91', 'base64', 'utf8'] as const;
+const FORMATS = ['base91', 'base64', 'dense'] as const;
 
 interface RunResult {
   status: number | null;
@@ -19,8 +19,8 @@ interface RunResult {
   stderr: Buffer;
 }
 
-function run(args: string[]): RunResult {
-  const result = spawnSync(process.execPath, [BIN, ...args], { cwd: ROOT });
+function run(args: string[], input?: string | Uint8Array): RunResult {
+  const result = spawnSync(process.execPath, [BIN, ...args], { cwd: ROOT, input });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -143,9 +143,104 @@ describe('CLI', () => {
         expect(output).toContain('string bytes (UTF-8)');
         expect(output).toContain('base64');
         expect(output).toContain('base91');
-        expect(output).toContain('utf8');
+        expect(output).toContain('dense');
         expect(output).toContain('base122');
         expect(output).toContain('deflate:');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'decode removes trailing LF and CRLF',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
+      try {
+        const data = randomBytes(1024);
+        const input = join(dir, 'input.bin');
+        writeFileSync(input, data);
+        for (const eol of ['\n', '\r\n']) {
+          const encoded = join(dir, 'encoded.txt');
+          const decodeResult = run(['encode', input, '-o', encoded, '--format', 'base91']);
+          expect(decodeResult.status).toBe(0);
+          writeFileSync(encoded, readFileSync(encoded, 'utf8') + eol, 'utf8');
+          const decoded = join(dir, 'decoded.bin');
+          const result = run(['decode', encoded, '-o', decoded, '--format', 'base91']);
+          expect(result.status, eol).toBe(0);
+          expect(readFileSync(decoded).equals(data), eol).toBe(true);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'dense --module roundtrip',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
+      try {
+        const data = randomBytes(16 * 1024);
+        const input = join(dir, 'input.bin');
+        const encoded = join(dir, 'encoded.mjs');
+        const decoded = join(dir, 'decoded.bin');
+        writeFileSync(input, data);
+
+        const encodeResult = run([
+          'encode',
+          input,
+          '-o',
+          encoded,
+          '--format=dense',
+          '--level=6',
+          '--module',
+        ]);
+        expect(encodeResult.status).toBe(0);
+        expect(encodeResult.stderr.toString()).toBe('');
+        const text = readFileSync(encoded, 'utf8');
+        expect(text.startsWith('export default "')).toBe(true);
+        expect(text.endsWith('";\n')).toBe(true);
+
+        const decodeResult = run(['decode', encoded, '-o', decoded, '--format', 'dense']);
+        expect(decodeResult.status).toBe(0);
+        expect(readFileSync(decoded).equals(data)).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'stdin input with - encodes and decodes',
+    () => {
+      const data = randomBytes(4096);
+      const encoded = run(['encode', '-', '--format=dense', '--level=6'], data);
+      expect(encoded.status).toBe(0);
+      expect(encoded.stderr.toString()).toBe('');
+      expect(encoded.stdout.length).toBeGreaterThan(0);
+
+      const decoded = run(['decode', '-', '--format', 'dense'], encoded.stdout);
+      expect(decoded.status).toBe(0);
+      expect(decoded.stderr.toString()).toBe('');
+      expect(decoded.stdout.equals(data)).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'missing input file exits with code 1 and a single utfpack line',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
+      try {
+        const result = run(['encode', join(dir, 'missing.bin')]);
+        expect(result.status).toBe(1);
+        const stderr = result.stderr.toString();
+        expect(stderr.startsWith('utfpack: ')).toBe(true);
+        expect(stderr.trimEnd().split('\n')).toHaveLength(1);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

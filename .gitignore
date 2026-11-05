@@ -2,3 +2,4 @@ node_modules/
 dist/
 plan/
 .cmp/
+__pycache__/

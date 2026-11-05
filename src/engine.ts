@@ -162,7 +162,6 @@ function bigIntToBytes(x: bigint, k: number): Uint8Array<ArrayBuffer> {
   if (k === 0) return new Uint8Array(0);
   const out = new Uint8Array(k);
   let hex = x.toString(16);
-  if (hex.length > k * 2) throw new UtfpackError('bad-value');
   hex = hex.padStart(k * 2, '0');
   for (let i = 0; i < k; i++) {
     out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);

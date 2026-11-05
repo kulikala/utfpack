@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
 import { decode, decodeText, decodeJSON } from '../src/index.ts';
 import { decode as decodeBase64 } from '../src/base64.ts';
-import { decode as decodeUtf8 } from '../src/utf8.ts';
+import { decode as decodeDense } from '../src/dense.ts';
 import { decodeSync } from '../src/sync.ts';
 import { encode, encodeText, encodeJSON } from '../src/encode.ts';
 import type { Format } from '../src/encode.ts';
@@ -25,12 +25,12 @@ function randomBytes(n: number, seed: number): Uint8Array {
   return out;
 }
 
-const formats: Format[] = ['base91', 'base64', 'utf8'];
+const formats: Format[] = ['base91', 'base64', 'dense'];
 
 const decoders = {
   base91: decode,
   base64: decodeBase64,
-  utf8: decodeUtf8,
+  dense: decodeDense,
 };
 
 describe('roundtrip (I-9)', () => {

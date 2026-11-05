@@ -4,18 +4,18 @@ import {
   constants,
   deflateRawSync,
   gzipSync,
-  inflateRawSync,
 } from 'node:zlib';
-import { decode91, encode91 } from '../src/base91.ts';
-import { decodeBytes, encodeBytes } from '../src/engine.ts';
-import { frame, unframe } from '../src/frame.ts';
-import { utf8 } from '../src/profiles.ts';
-import { decode as decode122, encode as encode122 } from '../src/base122.ts';
+import { encode91 } from '../src/base91.ts';
+import { encodeBytes } from '../src/engine.ts';
+import { frame } from '../src/frame.ts';
+import { dense } from '../src/profiles.ts';
+import { encode as encode122 } from '../src/base122.ts';
 
-type FormatName = 'base64' | 'base91' | 'utf8' | 'base122';
+type FormatName = 'base64' | 'base91' | 'dense' | 'base122';
+type RuntimeFormat = 'base64' | 'base91' | 'dense';
 
-const FORMATS: FormatName[] = ['base64', 'base91', 'utf8', 'base122'];
-const RUNTIME_FORMATS: FormatName[] = ['base64', 'base91', 'utf8'];
+const FORMATS: FormatName[] = ['base64', 'base91', 'dense', 'base122'];
+const RUNTIME_FORMATS: RuntimeFormat[] = ['base64', 'base91', 'dense'];
 const TARGETS = [1024, 10 * 1024, 100 * 1024, 1024 * 1024];
 const LABELS = ['1 KiB', '10 KiB', '100 KiB', '1 MiB'];
 const MAX_DECODE_MS = 1000;
@@ -104,8 +104,8 @@ function formatString(format: FormatName, z: Uint8Array): string {
       return Buffer.from(z).toString('base64');
     case 'base91':
       return encode91(z);
-    case 'utf8':
-      return encodeBytes(utf8, frame(utf8, z, true));
+    case 'dense':
+      return encodeBytes(dense, frame(dense, z, true));
     case 'base122':
       return new TextDecoder().decode(encode122(z));
   }
@@ -120,7 +120,7 @@ interface FormatResult {
   format: FormatName;
   text: string;
   identity: Cell;
-  utf8: Cell;
+  utf8Charset: Cell;
   gzip: number;
   brotli: number;
 }
@@ -140,13 +140,13 @@ function measurePayload(payload: Payload): FormatResult[] {
     const text = formatString(format, payload.z);
     const source = `export default ${JSON.stringify(text)};`;
     const identity = transform(source);
-    const utf8Cell = transform(source, 'utf8');
-    const utf8Buffer = Buffer.from(utf8Cell.code, 'utf8');
+    const utf8Charset = transform(source, 'utf8');
+    const utf8Buffer = Buffer.from(utf8Charset.code, 'utf8');
     return {
       format,
       text,
       identity,
-      utf8: utf8Cell,
+      utf8Charset,
       gzip: gzipSync(utf8Buffer, { level: 9 }).length,
       brotli: brotliCompressSync(utf8Buffer, {
         params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
@@ -155,14 +155,19 @@ function measurePayload(payload: Payload): FormatResult[] {
   });
 }
 
-async function runtimeSizes(): Promise<Record<'base91' | 'base64' | 'utf8', number>> {
-  const sources: Record<'base91' | 'base64' | 'utf8', string> = {
+interface RuntimeSize {
+  raw: number;
+  gzip: number;
+}
+
+async function runtimeSizes(): Promise<Record<RuntimeFormat, RuntimeSize>> {
+  const sources: Record<RuntimeFormat, string> = {
     base64: "import { decode } from 'utfpack/base64'; export { decode };",
     base91: "import { decode } from 'utfpack'; export { decode };",
-    utf8: "import { decode } from 'utfpack/utf8'; export { decode };",
+    dense: "import { decode } from 'utfpack/dense'; export { decode };",
   };
-  const sizes = {} as Record<'base91' | 'base64' | 'utf8', number>;
-  for (const format of RUNTIME_FORMATS as ('base91' | 'base64' | 'utf8')[]) {
+  const sizes = {} as Record<RuntimeFormat, RuntimeSize>;
+  for (const format of RUNTIME_FORMATS) {
     const result = await build({
       stdin: { contents: sources[format], resolveDir: process.cwd() },
       bundle: true,
@@ -172,9 +177,23 @@ async function runtimeSizes(): Promise<Record<'base91' | 'base64' | 'utf8', numb
     });
     const output = result.outputFiles?.[0];
     if (output === undefined) throw new Error('esbuild produced no output');
-    sizes[format] = Buffer.byteLength(output.text, 'utf8');
+    const bytes = Buffer.from(output.text, 'utf8');
+    sizes[format] = { raw: bytes.length, gzip: gzipSync(bytes, { level: 9 }).length };
   }
   return sizes;
+}
+
+type Decoder = (s: string) => Promise<Uint8Array<ArrayBuffer>>;
+
+async function loadDecoders(): Promise<Record<RuntimeFormat, Decoder>> {
+  const index = await import('../dist/index.js');
+  const b64 = await import('../dist/base64.js');
+  const denseEntry = await import('../dist/dense.js');
+  return {
+    base91: index.decode,
+    base64: b64.decode,
+    dense: denseEntry.decode,
+  };
 }
 
 function ratio(value: number, denominator: number): string {
@@ -194,39 +213,22 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-function decodePayload(format: FormatName, text: string): Uint8Array {
-  let z: Uint8Array;
-  switch (format) {
-    case 'base91':
-      z = decode91(text);
-      break;
-    case 'base64':
-      z = new Uint8Array(Buffer.from(text, 'base64'));
-      break;
-    case 'utf8': {
-      const { deflated, body } = unframe(decodeBytes(utf8, text));
-      if (!deflated) return body;
-      z = body;
-      break;
-    }
-    case 'base122':
-      z = decode122(new TextEncoder().encode(text));
-      break;
-  }
-  return new Uint8Array(inflateRawSync(z));
-}
-
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[(sorted.length - 1) >> 1];
 }
 
-function speed(payload: Payload, format: FormatName, text: string): number {
+async function speed(
+  payload: Payload,
+  format: RuntimeFormat,
+  text: string,
+  decoders: Record<RuntimeFormat, Decoder>,
+): Promise<number> {
   const expected = new TextEncoder().encode(payload.json);
   const times: number[] = [];
   for (let trial = 0; trial < 3; trial++) {
     const start = performance.now();
-    const output = decodePayload(format, text);
+    const output = await decoders[format](text);
     times.push(performance.now() - start);
     if (!sameBytes(output, expected)) {
       throw new Error(`${format} decode mismatch for ${payload.label}`);
@@ -237,14 +239,16 @@ function speed(payload: Payload, format: FormatName, text: string): number {
 
 function smallestTotal(
   rows: FormatResult[],
-  runtime: Record<'base91' | 'base64' | 'utf8', number>,
+  runtime: Record<RuntimeFormat, RuntimeSize>,
   gzip: boolean,
 ): { format: FormatName; total: number } {
   let best: { format: FormatName; total: number } | undefined;
   for (const row of rows) {
-    if (!RUNTIME_FORMATS.includes(row.format)) continue;
-    const runtimeBytes = runtime[row.format as 'base91' | 'base64' | 'utf8'];
-    const total = runtimeBytes + (gzip ? row.gzip : row.utf8.bytes);
+    if (!RUNTIME_FORMATS.includes(row.format as RuntimeFormat)) continue;
+    const runtimeSize = runtime[row.format as RuntimeFormat];
+    const total = gzip
+      ? runtimeSize.gzip + row.gzip
+      : runtimeSize.raw + row.utf8Charset.bytes;
     if (best === undefined || total < best.total) best = { format: row.format, total };
   }
   if (best === undefined) throw new Error('no runtime formats');
@@ -254,13 +258,17 @@ function smallestTotal(
 async function main(): Promise<void> {
   const payloads = buildPayloads();
   const runtime = await runtimeSizes();
+  const decoders = await loadDecoders();
 
   console.log('## Decode runtime size (minified ESM)');
   console.log();
-  console.log('| Metric | base64 | base91 | utf8 |');
+  console.log('| Metric | base64 | base91 | dense |');
   console.log('|---|---:|---:|---:|');
   console.log(
-    `| Decode runtime bytes | ${runtime.base64} | ${runtime.base91} | ${runtime.utf8} |`,
+    `| min | ${runtime.base64.raw} | ${runtime.base91.raw} | ${runtime.dense.raw} |`,
+  );
+  console.log(
+    `| gzip | ${runtime.base64.gzip} | ${runtime.base91.gzip} | ${runtime.dense.gzip} |`,
   );
   console.log();
 
@@ -272,7 +280,7 @@ async function main(): Promise<void> {
   console.log('## Minified `export default` module size');
   console.log();
   console.log(
-    '| Payload | Format | default charset | utf8 charset | gzip -9 | brotli 11 |',
+    '| Payload | Format | default charset | utf8 charset | gzip -9 (utf8 charset) | brotli 11 (utf8 charset) |',
   );
   console.log('|---|---|---:|---:|---:|---:|');
   for (const { payload, rows } of measured) {
@@ -281,7 +289,7 @@ async function main(): Promise<void> {
         `| ${payload.label} (${payload.z.length} B) | ${row.format} | ${cell(
           row.identity.bytes,
           payload.z.length,
-        )} | ${cell(row.utf8.bytes, payload.z.length)} | ${cell(
+        )} | ${cell(row.utf8Charset.bytes, payload.z.length)} | ${cell(
           row.gzip,
           payload.z.length,
         )} | ${cell(row.brotli, payload.z.length)} |`,
@@ -302,7 +310,7 @@ async function main(): Promise<void> {
     );
   }
   console.log();
-  console.log('base122 is a size reference only and is excluded from the totals.');
+  console.log('base122 is a size reference only and is excluded from the totals and timings.');
   console.log();
 
   const big = measured[measured.length - 1];
@@ -312,7 +320,13 @@ async function main(): Promise<void> {
   console.log('|---|---:|---|');
   let failed = false;
   for (const row of big.rows) {
-    const ms = speed(big.payload, row.format, row.text);
+    if (!RUNTIME_FORMATS.includes(row.format as RuntimeFormat)) continue;
+    const ms = await speed(
+      big.payload,
+      row.format as RuntimeFormat,
+      row.text,
+      decoders,
+    );
     const pass = ms <= MAX_DECODE_MS;
     if (!pass) failed = true;
     console.log(`| ${row.format} | ${ms.toFixed(1)} | ${pass ? 'PASS' : 'FAIL'} |`);

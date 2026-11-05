@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { encode91, decode91 } from '../src/base91.ts';
 import { encodeBytes, decodeBytes } from '../src/engine.ts';
 import { frame, unframe } from '../src/frame.ts';
-import { utf8 } from '../src/profiles.ts';
+import { dense } from '../src/profiles.ts';
 
 interface GoldenCase {
   hex: string;
@@ -12,7 +12,7 @@ interface GoldenCase {
 
 interface Golden {
   base91: GoldenCase[];
-  utf8: GoldenCase[];
+  dense: GoldenCase[];
 }
 
 function loadGolden(): Golden {
@@ -40,12 +40,12 @@ describe('golden vectors', () => {
     }
   });
 
-  test('utf8: enumerative format and frame', () => {
-    expect(golden.utf8).toHaveLength(7);
-    for (const item of golden.utf8) {
+  test('dense: enumerative format and frame', () => {
+    expect(golden.dense).toHaveLength(7);
+    for (const item of golden.dense) {
       const data = fromHex(item.hex);
-      expect(encodeBytes(utf8, frame(utf8, data, false))).toBe(item.text);
-      expect(unframe(decodeBytes(utf8, item.text)).body).toEqual(data);
+      expect(encodeBytes(dense, frame(dense, data, false))).toBe(item.text);
+      expect(unframe(decodeBytes(dense, item.text)).body).toEqual(data);
     }
   });
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate test/golden.json with an independent Python implementation.
 
-Covers the base91 format (D-1) and the utf8 enumerative format (D-3) without
+Covers the base91 format (D-1) and the dense enumerative format (D-3) without
 deflate.  Run with: python3 -I scripts/golden.py
 """
 
@@ -239,9 +239,9 @@ def build_header(deflated, pad, version=0):
     return (version << 4) | ((1 if deflated else 0) << 2) | (pad & 0x03)
 
 
-def build_utf8_profile():
+def build_dense_profile():
     return Profile(
-        "utf8",
+        "dense",
         [91, 1888, 61403],
         [1, 2, 3],
         [
@@ -265,13 +265,13 @@ def build_utf8_profile():
 
 
 def main():
-    profile = build_utf8_profile()
+    profile = build_dense_profile()
     engine = Engine(profile)
     K = engine.K
     lengths = [0, 1, 2, 13, 14, 100, K + 1]
 
     rng = random.Random(SEED)
-    result = {"base91": [], "utf8": []}
+    result = {"base91": [], "dense": []}
 
     for length in lengths:
         data = bytes(rng.randrange(256) for _ in range(length))
@@ -286,12 +286,12 @@ def main():
         text, used_pad, chunks = engine.encode(framed)
         if used_pad != pad:
             raise SystemExit(
-                "error: utf8 pad mismatch (%d != %d)" % (used_pad, pad)
+                "error: dense pad mismatch (%d != %d)" % (used_pad, pad)
             )
         engine.verify(chunks)
         if engine.decode(text, pad) != framed:
-            raise SystemExit("error: utf8 roundtrip failed")
-        result["utf8"].append({"hex": data.hex(), "text": text})
+            raise SystemExit("error: dense roundtrip failed")
+        result["dense"].append({"hex": data.hex(), "text": text})
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
@@ -299,7 +299,7 @@ def main():
         f.write("\n")
 
     print("alphabet: %d chars" % len(ALPHABET))
-    print("utf8: K=%d, lengths=%s" % (K, lengths))
+    print("dense: K=%d, lengths=%s" % (K, lengths))
     print("wrote %s" % OUT.relative_to(ROOT))
     return 0
 

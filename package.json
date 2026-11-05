@@ -14,9 +14,9 @@
       "types": "./dist/base64.d.ts",
       "default": "./dist/base64.js"
     },
-    "./utf8": {
-      "types": "./dist/utf8.d.ts",
-      "default": "./dist/utf8.js"
+    "./dense": {
+      "types": "./dist/dense.d.ts",
+      "default": "./dist/dense.js"
     },
     "./sync": {
       "types": "./dist/sync.d.ts",
@@ -41,18 +41,17 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "test": "npm run build && vitest run",
     "bench": "npm run build && node scripts/bench.ts",
-    "size": "npm run build && node scripts/size.ts"
+    "size": "npm run build && node scripts/size.ts",
+    "prepack": "npm run build"
   },
   "keywords": [
     "binary",
     "encoding",
     "unicode",
     "base64",
-    "base122",
-    "base32768",
     "deflate",
     "compression"
   ],

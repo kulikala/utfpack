@@ -11,10 +11,10 @@ import type { Format } from './encode.ts';
 import { encode91, decode91 } from './base91.ts';
 import { decodeBytes, encodeBytes } from './engine.ts';
 import { frame, unframe } from './frame.ts';
-import { utf8 } from './profiles.ts';
+import { dense } from './profiles.ts';
 import { encode as encode122 } from './base122.ts';
 
-const FORMATS: readonly Format[] = ['base91', 'base64', 'utf8'];
+const FORMATS: readonly Format[] = ['base91', 'base64', 'dense'];
 
 interface Options {
   input: string;
@@ -51,11 +51,16 @@ function parseOptions(args: string[], allowLevel: boolean, allowModule: boolean)
       const value = args[++i];
       if (value === undefined) throw new Error('utfpack: --format requires a value');
       format = parseFormat(value);
+    } else if (arg.startsWith('--format=')) {
+      format = parseFormat(arg.slice('--format='.length));
     } else if (arg === '--level') {
       if (!allowLevel) throw new Error(`utfpack: unknown option: ${arg}`);
       const value = args[++i];
       if (value === undefined) throw new Error('utfpack: --level requires a value');
       level = parseLevel(value);
+    } else if (arg.startsWith('--level=')) {
+      if (!allowLevel) throw new Error(`utfpack: unknown option: ${arg}`);
+      level = parseLevel(arg.slice('--level='.length));
     } else if (arg === '--module') {
       if (!allowModule) throw new Error(`utfpack: unknown option: ${arg}`);
       module = true;
@@ -88,18 +93,25 @@ function decodeInput(format: Format, text: string): Uint8Array<ArrayBuffer> {
       return new Uint8Array(inflateRawSync(z));
     }
     case 'base64': {
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text)) {
+        throw new Error('utfpack: invalid character');
+      }
       const z = Buffer.from(text, 'base64');
       return new Uint8Array(inflateRawSync(z));
     }
-    case 'utf8': {
-      const { deflated, body } = unframe(decodeBytes(utf8, text));
+    case 'dense': {
+      const { deflated, body } = unframe(decodeBytes(dense, text));
       return deflated ? new Uint8Array(inflateRawSync(body)) : new Uint8Array(body);
     }
   }
 }
 
+function readInput(path: string): Uint8Array {
+  return new Uint8Array(path === '-' ? readFileSync(0) : readFileSync(path));
+}
+
 function readDecodeInput(path: string): string {
-  let text = readFileSync(path, 'utf8');
+  let text = path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8');
   text = text.replace(/(?:\r?\n)+$/, '');
   if (text.startsWith('export default "') && text.endsWith('";')) {
     text = text.slice('export default "'.length, -2);
@@ -109,7 +121,7 @@ function readDecodeInput(path: string): string {
 
 function encodeCommand(args: string[]): void {
   const opts = parseOptions(args, true, true);
-  const data = readFileSync(opts.input);
+  const data = readInput(opts.input);
   const text = encode(data, { format: opts.format, level: opts.level });
   const output = opts.module ? `export default ${JSON.stringify(text)};\n` : text;
   writeOutput(output, opts.output);
@@ -138,21 +150,22 @@ function statsCommand(args: string[]): void {
   }
   if (input === undefined) throw new Error('utfpack: missing input file');
 
-  const data = readFileSync(input);
+  const data = readInput(input);
   const z = deflateRawSync(data, { level: 9 });
   const rows: [string, Uint8Array<ArrayBuffer>][] = [
     ['base64', new Uint8Array(Buffer.from(z.toString('base64'), 'utf8'))],
     ['base91', new Uint8Array(Buffer.from(encode91(z), 'utf8'))],
-    ['utf8', new Uint8Array(Buffer.from(encodeBytes(utf8, frame(utf8, z, true)), 'utf8'))],
+    ['dense', new Uint8Array(Buffer.from(encodeBytes(dense, frame(dense, z, true)), 'utf8'))],
     ['base122', encode122(z)],
   ];
 
   console.log('| Format | string bytes (UTF-8) | vs deflated | gzip -9 | brotli 11 |');
   console.log('|---|---:|---:|---:|---:|');
   for (const [name, bytes] of rows) {
-    const ratio = z.length === 0 ? 0 : (bytes.length / z.length) * 100;
+    const ratio = z.length === 0 ? 0 : (bytes.length / z.length) * 100 - 100;
+    const shown = `${ratio >= 0 ? '+' : ''}${ratio.toFixed(1)}%`;
     console.log(
-      `| ${name} | ${bytes.length} | ${ratio.toFixed(2)}% | ${gzipSync(bytes, {
+      `| ${name} | ${bytes.length} | ${shown} | ${gzipSync(bytes, {
         level: 9,
       }).length} | ${compressed(bytes, 11)} |`,
     );
@@ -182,6 +195,7 @@ try {
   main(process.argv.slice(2));
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
-  console.error(message.split('\n')[0]);
+  const first = message.split('\n')[0];
+  console.error(first.startsWith('utfpack: ') ? first : `utfpack: ${first}`);
   process.exitCode = 1;
 }

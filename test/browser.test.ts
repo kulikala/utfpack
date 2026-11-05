@@ -12,13 +12,13 @@ const TIMEOUT = 120_000;
 const BUNDLE_SOURCE = [
   "import { decode, decodeText, decodeJSON } from 'utfpack';",
   "import * as b64 from 'utfpack/base64';",
-  "import * as u8 from 'utfpack/utf8';",
+  "import * as dn from 'utfpack/dense';",
   "import * as sy from 'utfpack/sync';",
-  'globalThis.__u = { decode, decodeText, decodeJSON, b64, u8, sy };',
+  'globalThis.__u = { decode, decodeText, decodeJSON, b64, dn, sy };',
 ].join('\n');
 
-type EntryName = 'base91' | 'base64' | 'utf8';
-const ENTRIES: EntryName[] = ['base91', 'base64', 'utf8'];
+type EntryName = 'base91' | 'base64' | 'dense';
+const ENTRIES: EntryName[] = ['base91', 'base64', 'dense'];
 
 let browser: Browser | undefined;
 let page: Page;
@@ -41,7 +41,7 @@ async function decodeOnPage(target: Page, format: EntryName, text: string): Prom
   }
   return target.evaluate(
     async (s) =>
-      Array.from((await (globalThis as any).__u.u8.decode(s)) as Uint8Array),
+      Array.from((await (globalThis as any).__u.dn.decode(s)) as Uint8Array),
     text,
   );
 }
@@ -57,7 +57,7 @@ async function decodeTextOnPage(
   if (format === 'base64') {
     return target.evaluate((s) => (globalThis as any).__u.b64.decodeText(s), text);
   }
-  return target.evaluate((s) => (globalThis as any).__u.u8.decodeText(s), text);
+  return target.evaluate((s) => (globalThis as any).__u.dn.decodeText(s), text);
 }
 
 async function decodeJSONOnPage(
@@ -71,7 +71,7 @@ async function decodeJSONOnPage(
   if (format === 'base64') {
     return target.evaluate((s) => (globalThis as any).__u.b64.decodeJSON(s), text);
   }
-  return target.evaluate((s) => (globalThis as any).__u.u8.decodeJSON(s), text);
+  return target.evaluate((s) => (globalThis as any).__u.dn.decodeJSON(s), text);
 }
 
 beforeAll(async () => {
