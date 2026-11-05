@@ -12,103 +12,121 @@ interface BuildOutcome {
   inputs: Record<string, InputInfo>;
 }
 
-async function bundle(contents: string, minify: boolean): Promise<BuildOutcome> {
+interface Entry {
+  label: string;
+  source: string;
+  budget: number;
+}
+
+async function bundle(contents: string): Promise<BuildOutcome> {
   const result = await build({
     stdin: { contents, resolveDir: process.cwd() },
     bundle: true,
-    minify,
+    minify: true,
     format: 'esm',
-    charset: 'utf8',
-    metafile: true,
     write: false,
+    metafile: true,
   });
 
-  const output = result.outputFiles[0];
-  const text = output.text;
+  const output = result.outputFiles?.[0];
+  if (output === undefined) throw new Error('esbuild produced no output');
+  const bytes = Buffer.from(output.text, 'utf8');
   const metafile = result.metafile;
-  if (metafile === undefined) throw new Error('missing esbuild metafile');
+  if (metafile === undefined) throw new Error('esbuild produced no metafile');
   const outputMeta = Object.values(metafile.outputs)[0];
-  const bytes = Buffer.from(text, 'utf8');
 
   return {
-    text,
+    text: output.text,
     raw: bytes.length,
     gzip: gzipSync(bytes, { level: 9 }).length,
-    inputs: outputMeta.inputs,
+    inputs: outputMeta?.inputs ?? {},
   };
 }
 
-function sumInputs(inputs: Record<string, InputInfo>, needle: string): number {
-  let total = 0;
-  for (const [path, info] of Object.entries(inputs)) {
-    if (path.includes(needle)) total += info.bytesInOutput;
+const entries: Entry[] = [
+  {
+    label: '(a) decode',
+    source: "import { decode } from 'utfpack'; export { decode };",
+    budget: 600,
+  },
+  {
+    label: '(b) decodeJSON',
+    source: "import { decodeJSON } from 'utfpack'; export { decodeJSON };",
+    budget: 600,
+  },
+  {
+    label: '(c) decode (base64)',
+    source: "import { decode } from 'utfpack/base64'; export { decode };",
+    budget: 300,
+  },
+  {
+    label: '(d) decode (utf8)',
+    source: "import { decode } from 'utfpack/utf8'; export { decode };",
+    budget: 3072,
+  },
+  {
+    label: '(e) decodeSync',
+    source: "import { decodeSync } from 'utfpack/sync'; export { decodeSync };",
+    budget: 4608,
+  },
+];
+
+function forbidden(path: string): boolean {
+  return (
+    path.includes('fflate') ||
+    /(^|\/)(engine|frame)(\.|\/|$)/.test(path)
+  );
+}
+
+async function main(): Promise<void> {
+  const outcomes: BuildOutcome[] = [];
+  for (const entry of entries) {
+    outcomes.push(await bundle(entry.source));
   }
-  return total;
+
+  console.log('## Bundle size');
+  console.log();
+  console.log('| Entry | Raw bytes | gzip -9 | Budget | Result |');
+  console.log('|---|---:|---:|---:|---|');
+
+  let failed = false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const outcome = outcomes[i];
+    const pass = outcome.raw <= entry.budget;
+    if (!pass) failed = true;
+    console.log(
+      `| ${entry.label} | ${outcome.raw} | ${outcome.gzip} | ${entry.budget} | ${
+        pass ? 'PASS' : 'FAIL'
+      } |`,
+    );
+  }
+  console.log();
+
+  const badInputs = Object.keys(outcomes[0].inputs).filter(forbidden);
+  const clean = badInputs.length === 0;
+  if (!clean) failed = true;
+
+  console.log('## Checks');
+  console.log();
+  console.log('| Check | Measured | Result |');
+  console.log('|---|---|---|');
+  console.log(
+    `| (a) inputs contain no fflate, engine, or frame | ${
+      clean ? 'none' : badInputs.join(', ')
+    } | ${clean ? 'PASS' : 'FAIL'} |`,
+  );
+  console.log();
+
+  if (failed) process.exitCode = 1;
 }
 
-function main(): void {
-  const entries: [string, string][] = [
-    ['(a) decode', "import { decode } from 'utfpack'; export { decode };"],
-    ['(b) decode + bytes', "import { decode, bytes } from 'utfpack'; export { decode, bytes };"],
-    ['(c) decodeAsync (native)', "import { decodeAsync } from 'utfpack/native'; export { decodeAsync };"],
-  ];
-
-  const run = async (): Promise<void> => {
-    const outcomes: BuildOutcome[] = [];
-    for (const [, source] of entries) {
-      outcomes.push(await bundle(source, true));
-    }
-    const unminifiedA = await bundle(entries[0][1], false);
-
-    console.log('## Bundle size');
-    console.log();
-    console.log('| Entry | Raw bytes | gzip bytes |');
-    console.log('|---|---:|---:|');
-    for (let i = 0; i < entries.length; i++) {
-      console.log(`| ${entries[i][0]} | ${outcomes[i].raw} | ${outcomes[i].gzip} |`);
-    }
-    console.log();
-
-    const a = outcomes[0];
-    const c = outcomes[2];
-    const tablesBytesA = sumInputs(a.inputs, 'tables/bytes');
-    const fflateA = sumInputs(a.inputs, 'fflate');
-    const fflateC = sumInputs(c.inputs, 'fflate');
-    const hasDeflateSync = unminifiedA.text.includes('deflateSync');
-    const hasEncodeBytes = unminifiedA.text.includes('encodeBytes');
-
-    const checks: [string, string, number | string, boolean][] = [
-      ['(a) raw bytes <= 16384', String(a.raw), 16384, a.raw <= 16384],
-      ['(a) bytes table contribution = 0', String(tablesBytesA), 0, tablesBytesA === 0],
-      ['(a) fflate contribution <= 5120', String(fflateA), 5120, fflateA <= 5120],
-      ['(c) fflate contribution = 0', String(fflateC), 0, fflateC === 0],
-      ['(a) unminified output has no deflateSync', hasDeflateSync ? 'present' : 'absent', 'absent', !hasDeflateSync],
-      ['(a) unminified output has no encodeBytes', hasEncodeBytes ? 'present' : 'absent', 'absent', !hasEncodeBytes],
-    ];
-
-    console.log('## Checks');
-    console.log();
-    console.log('| Check | Measured | Limit | Result |');
-    console.log('|---|---:|---:|---|');
-    let failed = false;
-    for (const [label, measured, limit, pass] of checks) {
-      if (!pass) failed = true;
-      console.log(`| ${label} | ${measured} | ${limit} | ${pass ? 'PASS' : 'FAIL'} |`);
-    }
-    console.log();
-
-    if (failed) process.exitCode = 1;
-  };
-
-  run().catch((err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes('Could not resolve')) {
-      console.error('Could not resolve utfpack from dist/. Run npm run build first.');
-    } else {
-      console.error(message);
-    }
-    process.exitCode = 1;
-  });
-}
-
-main();
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes('Could not resolve')) {
+    console.error('run npm run build');
+  } else {
+    console.error(message);
+  }
+  process.exitCode = 1;
+});

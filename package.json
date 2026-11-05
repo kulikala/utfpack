@@ -10,9 +10,21 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./native": {
-      "types": "./dist/native.d.ts",
-      "default": "./dist/native.js"
+    "./base64": {
+      "types": "./dist/base64.d.ts",
+      "default": "./dist/base64.js"
+    },
+    "./utf8": {
+      "types": "./dist/utf8.d.ts",
+      "default": "./dist/utf8.js"
+    },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "default": "./dist/sync.js"
+    },
+    "./encode": {
+      "types": "./dist/encode.d.ts",
+      "default": "./dist/encode.js"
     },
     "./package.json": "./package.json"
   },

@@ -2,10 +2,7 @@ export type UtfpackErrorCode =
   | 'invalid-char'
   | 'bad-length'
   | 'bad-value'
-  | 'bad-version'
-  | 'inflate'
-  | 'too-large'
-  | 'unsupported';
+  | 'bad-version';
 
 export class UtfpackError extends Error {
   readonly code: UtfpackErrorCode;

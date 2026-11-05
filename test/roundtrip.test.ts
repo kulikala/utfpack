@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
-import { encode, decode } from '../src/index.ts';
-import { decodeBytes } from '../src/engine.ts';
-import { chars, bytes } from '../src/profiles.ts';
+import { decode, decodeText, decodeJSON } from '../src/index.ts';
+import { decode as decodeBase64 } from '../src/base64.ts';
+import { decode as decodeUtf8 } from '../src/utf8.ts';
+import { decodeSync } from '../src/sync.ts';
+import { encode, encodeText, encodeJSON } from '../src/encode.ts';
+import type { Format } from '../src/encode.ts';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -22,65 +25,69 @@ function randomBytes(n: number, seed: number): Uint8Array {
   return out;
 }
 
-const profiles = [
-  ['chars', chars],
-  ['bytes', bytes],
-] as const;
+const formats: Format[] = ['base91', 'base64', 'utf8'];
 
-describe('roundtrip (I-3)', () => {
-  for (const [name, profile] of profiles) {
-    for (const compress of ['auto', false] as const) {
-      test(`${name}: 0..4096 bytes with compress ${String(compress)}`, () => {
-        fc.assert(
-          fc.property(fc.uint8Array({ maxLength: 4096 }), (data) => {
-            const text = encode(data, { profile, compress });
-            expect(decode(text, { profile })).toEqual(data);
-          }),
-          { numRuns: 40 },
-        );
-      });
-    }
+const decoders = {
+  base91: decode,
+  base64: decodeBase64,
+  utf8: decodeUtf8,
+};
+
+describe('roundtrip (I-9)', () => {
+  for (const format of formats) {
+    test(`${format}: 0..4096 bytes`, async () => {
+      await fc.assert(
+        fc.asyncProperty(fc.uint8Array({ maxLength: 4096 }), async (data) => {
+          const text = encode(data, { format });
+          expect(await decoders[format](text)).toEqual(data);
+        }),
+        { numRuns: 40 },
+      );
+    });
   }
 
-  for (const [name, profile] of profiles) {
+  test('sync: base91 0..4096 bytes', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.uint8Array({ maxLength: 4096 }), async (data) => {
+        expect(decodeSync(encode(data))).toEqual(data);
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  test('encodeText and decodeText', async () => {
+    const text = 'こんにちは, utfpack! 123';
+    expect(await decodeText(encodeText(text))).toBe(text);
+  });
+
+  test('encodeJSON and decodeJSON', async () => {
+    const values: unknown[] = [
+      { id: 7, name: '日本語', tags: ['a', true, null] },
+      '日本語の文字列',
+      [],
+    ];
+    for (const value of values) {
+      expect(await decodeJSON(encodeJSON(value))).toEqual(value);
+    }
+  });
+
+  for (const format of formats) {
     test(
-      `${name}: fixed 1 MB random (mulberry32 seed 0x12345678)`,
-      () => {
+      `${format}: 1 MiB random`,
+      async () => {
         const data = randomBytes(1 << 20, 0x12345678);
-        const text = encode(data, { profile, compress: 'auto' });
-        expect(decode(text, { profile })).toEqual(data);
+        const text = encode(data, { format });
+        expect(await decoders[format](text)).toEqual(data);
       },
       120_000,
     );
   }
-});
 
-describe('deflate flag (I-6)', () => {
-  const zeros = new Uint8Array(10 * 1024);
-  const noise = randomBytes(10 * 1024, 0x9e3779b9);
-
-  for (const [name, profile] of profiles) {
-    test(`${name}: auto sets bit2 for compressible data only`, () => {
-      const z = decodeBytes(profile, encode(zeros, { profile, compress: 'auto' }))[0] & 4;
-      const r = decodeBytes(profile, encode(noise, { profile, compress: 'auto' }))[0] & 4;
-      expect(z).toBe(4);
-      expect(r).toBe(0);
-      expect(decode(encode(zeros, { profile, compress: 'auto' }), { profile })).toEqual(zeros);
-      expect(decode(encode(noise, { profile, compress: 'auto' }), { profile })).toEqual(noise);
-    });
-
-    test(`${name}: compress false never sets bit2`, () => {
-      const flag = decodeBytes(profile, encode(zeros, { profile, compress: false }))[0] & 4;
-      expect(flag).toBe(0);
-      expect(decode(encode(zeros, { profile, compress: false }), { profile })).toEqual(zeros);
-    });
-
-    test(`${name}: compress true always sets bit2`, () => {
-      for (const data of [zeros, noise]) {
-        const flag = decodeBytes(profile, encode(data, { profile, compress: true }))[0] & 4;
-        expect(flag).toBe(4);
-        expect(decode(encode(data, { profile, compress: true }), { profile })).toEqual(data);
-      }
+  for (const format of formats) {
+    test(`${format}: empty input`, async () => {
+      const data = new Uint8Array(0);
+      const text = encode(data, { format });
+      expect(await decoders[format](text)).toEqual(data);
     });
   }
 });

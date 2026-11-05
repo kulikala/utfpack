@@ -1,18 +1,3 @@
-import {
-  CHARS_RANGES,
-  CHARS_COUNT,
-} from './tables/chars.ts';
-import {
-  BYTES_RANGES_1,
-  BYTES_RANGES_2,
-  BYTES_RANGES_3,
-  BYTES_RANGES_4,
-  BYTES_COUNT_1,
-  BYTES_COUNT_2,
-  BYTES_COUNT_3,
-  BYTES_COUNT_4,
-} from './tables/bytes.ts';
-
 export interface ProfileClass {
   readonly count: number;
   readonly width: number;
@@ -25,19 +10,22 @@ export interface Profile {
   readonly L: number;
 }
 
-export const chars: Profile = {
-  name: 'chars',
-  classes: [{ count: CHARS_COUNT, width: 1, ranges: CHARS_RANGES }],
-  L: 256,
-};
-
-export const bytes: Profile = {
-  name: 'bytes',
+export const utf8: Profile = {
+  name: 'utf8',
   classes: [
-    { count: BYTES_COUNT_1, width: 1, ranges: BYTES_RANGES_1 },
-    { count: BYTES_COUNT_2, width: 2, ranges: BYTES_RANGES_2 },
-    { count: BYTES_COUNT_3, width: 3, ranges: BYTES_RANGES_3 },
-    { count: BYTES_COUNT_4, width: 4, ranges: BYTES_RANGES_4 },
+    { count: 91, width: 1, ranges: [0x20, 2, 0x23, 25, 0x3d, 31, 0x5d, 3, 0x61, 30] },
+    { count: 1888, width: 2, ranges: [0xa0, 1888] },
+    {
+      count: 61403,
+      width: 3,
+      ranges: [
+        0x800, 0x1828,
+        0x202a, 0xb7d6,
+        0xe000, 0x1dd0,
+        0xfdf0, 0x10f,
+        0xff00, 0xfe,
+      ],
+    },
   ],
   L: 1024,
 };

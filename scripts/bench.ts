@@ -1,10 +1,24 @@
-import { encode, decode, chars, bytes } from '../src/index.ts';
-import type { Profile } from '../src/profiles.ts';
-import { deflate } from '../src/deflate.ts';
-import { inflate } from '../src/inflate.ts';
-import { encode as base122Encode, decode as base122Decode } from '../src/base122.ts';
+import { build, transformSync } from 'esbuild';
+import {
+  brotliCompressSync,
+  constants,
+  deflateRawSync,
+  gzipSync,
+  inflateRawSync,
+} from 'node:zlib';
+import { decode91, encode91 } from '../src/base91.ts';
+import { decodeBytes, encodeBytes } from '../src/engine.ts';
+import { frame, unframe } from '../src/frame.ts';
+import { utf8 } from '../src/profiles.ts';
+import { decode as decode122, encode as encode122 } from '../src/base122.ts';
 
-const SIZE = 1 << 20;
+type FormatName = 'base64' | 'base91' | 'utf8' | 'base122';
+
+const FORMATS: FormatName[] = ['base64', 'base91', 'utf8', 'base122'];
+const RUNTIME_FORMATS: FormatName[] = ['base64', 'base91', 'utf8'];
+const TARGETS = [1024, 10 * 1024, 100 * 1024, 1024 * 1024];
+const LABELS = ['1 KiB', '10 KiB', '100 KiB', '1 MiB'];
+const MAX_DECODE_MS = 1000;
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -17,45 +31,159 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-function randomInput(): Uint8Array {
+interface Payload {
+  label: string;
+  target: number;
+  json: string;
+  z: Uint8Array<ArrayBuffer>;
+}
+
+function buildPayloads(): Payload[] {
   const rnd = mulberry32(0x12345678);
-  const data = new Uint8Array(SIZE);
-  for (let i = 0; i < SIZE; i++) data[i] = Math.floor(rnd() * 256);
-  return data;
-}
+  const parts: string[] = [];
+  let nextId = 0;
 
-function repeatInput(pattern: string): Uint8Array {
-  const unit = new TextEncoder().encode(pattern);
-  const data = new Uint8Array(SIZE);
-  for (let i = 0; i < SIZE; i++) data[i] = unit[i % unit.length];
-  return data;
-}
-
-function jsonInput(): Uint8Array {
-  const parts: string[] = ['['];
-  let length = 1;
-  for (let i = 0; length < SIZE; i++) {
-    const item = `${i === 0 ? '' : ','}{"id":${i},"name":"user-${i}","tags":["alpha","beta","gamma","delta"]}`;
-    parts.push(item);
-    length += item.length;
+  function more(count: number): void {
+    for (let k = 0; k < count; k++) {
+      const id = nextId++;
+      const obj = {
+        id,
+        name: 'user' + Math.floor(rnd() * 0x100000000).toString(36),
+        score: Math.round(rnd() * 1000000) / 100,
+        tags: [
+          't' + Math.floor(rnd() * 20),
+          'u' + Math.floor(rnd() * 20),
+          'v' + Math.floor(rnd() * 20),
+        ],
+      };
+      parts.push(JSON.stringify(obj));
+    }
   }
-  const text = parts.join('');
-  return new TextEncoder().encode(text.slice(0, SIZE));
+
+  const prefix = (n: number): string => '[' + parts.slice(0, n).join(',') + ']';
+  const deflatedLength = (n: number): number =>
+    deflateRawSync(Buffer.from(prefix(n), 'utf8'), { level: 9 }).length;
+
+  let upper = 1024;
+  more(upper);
+  while (deflatedLength(upper) < TARGETS[TARGETS.length - 1]) {
+    more(upper);
+    upper *= 2;
+    if (upper > 2_000_000) {
+      throw new Error('payload generation did not reach 1 MiB');
+    }
+  }
+
+  const payloads: Payload[] = [];
+  for (let t = 0; t < TARGETS.length; t++) {
+    const target = TARGETS[t];
+    let lo = 1;
+    let hi = upper;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (deflatedLength(mid) >= target) hi = mid;
+      else lo = mid + 1;
+    }
+    let count = lo;
+    while (count > 1 && deflatedLength(count - 1) >= target) count--;
+    const json = prefix(count);
+    const z = deflateRawSync(Buffer.from(json, 'utf8'), { level: 9 });
+    payloads.push({
+      label: LABELS[t],
+      target,
+      json,
+      z: new Uint8Array(z),
+    });
+  }
+  return payloads;
 }
 
-interface Result {
-  input: string;
-  deflated: boolean;
-  method: string;
-  utf8Bytes: number;
-  utf16Units: number;
-  encodeMs: number;
-  decodeMs: number;
+function formatString(format: FormatName, z: Uint8Array): string {
+  switch (format) {
+    case 'base64':
+      return Buffer.from(z).toString('base64');
+    case 'base91':
+      return encode91(z);
+    case 'utf8':
+      return encodeBytes(utf8, frame(utf8, z, true));
+    case 'base122':
+      return new TextDecoder().decode(encode122(z));
+  }
 }
 
-function median(values: number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[(sorted.length - 1) >> 1];
+interface Cell {
+  bytes: number;
+  code: string;
+}
+
+interface FormatResult {
+  format: FormatName;
+  text: string;
+  identity: Cell;
+  utf8: Cell;
+  gzip: number;
+  brotli: number;
+}
+
+function transform(source: string, charset?: 'utf8'): Cell {
+  const result = transformSync(source, {
+    loader: 'js',
+    format: 'esm',
+    minify: true,
+    ...(charset === undefined ? {} : { charset }),
+  });
+  return { bytes: Buffer.byteLength(result.code, 'utf8'), code: result.code };
+}
+
+function measurePayload(payload: Payload): FormatResult[] {
+  return FORMATS.map((format) => {
+    const text = formatString(format, payload.z);
+    const source = `export default ${JSON.stringify(text)};`;
+    const identity = transform(source);
+    const utf8Cell = transform(source, 'utf8');
+    const utf8Buffer = Buffer.from(utf8Cell.code, 'utf8');
+    return {
+      format,
+      text,
+      identity,
+      utf8: utf8Cell,
+      gzip: gzipSync(utf8Buffer, { level: 9 }).length,
+      brotli: brotliCompressSync(utf8Buffer, {
+        params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+      }).length,
+    };
+  });
+}
+
+async function runtimeSizes(): Promise<Record<'base91' | 'base64' | 'utf8', number>> {
+  const sources: Record<'base91' | 'base64' | 'utf8', string> = {
+    base64: "import { decode } from 'utfpack/base64'; export { decode };",
+    base91: "import { decode } from 'utfpack'; export { decode };",
+    utf8: "import { decode } from 'utfpack/utf8'; export { decode };",
+  };
+  const sizes = {} as Record<'base91' | 'base64' | 'utf8', number>;
+  for (const format of RUNTIME_FORMATS as ('base91' | 'base64' | 'utf8')[]) {
+    const result = await build({
+      stdin: { contents: sources[format], resolveDir: process.cwd() },
+      bundle: true,
+      minify: true,
+      format: 'esm',
+      write: false,
+    });
+    const output = result.outputFiles?.[0];
+    if (output === undefined) throw new Error('esbuild produced no output');
+    sizes[format] = Buffer.byteLength(output.text, 'utf8');
+  }
+  return sizes;
+}
+
+function ratio(value: number, denominator: number): string {
+  if (denominator === 0) return '0.0%';
+  return ((value / denominator) * 100 - 100).toFixed(1) + '%';
+}
+
+function cell(value: number, denominator: number): string {
+  return `${value} (${ratio(value, denominator)})`;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -66,230 +194,136 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-function base64Encode(data: Uint8Array): string {
-  return Buffer.from(data).toString('base64');
-}
-
-function base64Decode(text: string): Uint8Array {
-  return Buffer.from(text, 'base64');
-}
-
-function inflateIfNeeded(data: Uint8Array, deflated: boolean): Uint8Array {
-  return deflated ? inflate(data) : data;
-}
-
-function runBase64(input: Uint8Array, deflated: boolean): Result {
-  const encodeTimes: number[] = [];
-  const decodeTimes: number[] = [];
-  let text = '';
-  let decoded: Uint8Array = new Uint8Array(0);
-
-  for (let trial = 0; trial < 3; trial++) {
-    const t0 = performance.now();
-    const payload = deflated ? deflate(input, 9) : input;
-    text = base64Encode(payload);
-    const t1 = performance.now();
-    decoded = inflateIfNeeded(base64Decode(text), deflated);
-    const t2 = performance.now();
-    encodeTimes.push(t1 - t0);
-    decodeTimes.push(t2 - t1);
-    if (!sameBytes(decoded, input)) throw new Error('base64 roundtrip mismatch');
+function decodePayload(format: FormatName, text: string): Uint8Array {
+  let z: Uint8Array;
+  switch (format) {
+    case 'base91':
+      z = decode91(text);
+      break;
+    case 'base64':
+      z = new Uint8Array(Buffer.from(text, 'base64'));
+      break;
+    case 'utf8': {
+      const { deflated, body } = unframe(decodeBytes(utf8, text));
+      if (!deflated) return body;
+      z = body;
+      break;
+    }
+    case 'base122':
+      z = decode122(new TextEncoder().encode(text));
+      break;
   }
-
-  return {
-    input: '',
-    deflated,
-    method: 'base64',
-    utf8Bytes: Buffer.byteLength(text, 'utf8'),
-    utf16Units: text.length,
-    encodeMs: median(encodeTimes),
-    decodeMs: median(decodeTimes),
-  };
+  return new Uint8Array(inflateRawSync(z));
 }
 
-function runBase122(input: Uint8Array, deflated: boolean): Result {
-  const encodeTimes: number[] = [];
-  const decodeTimes: number[] = [];
-  let encoded = new Uint8Array(0);
-  let decoded: Uint8Array = new Uint8Array(0);
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[(sorted.length - 1) >> 1];
+}
 
+function speed(payload: Payload, format: FormatName, text: string): number {
+  const expected = new TextEncoder().encode(payload.json);
+  const times: number[] = [];
   for (let trial = 0; trial < 3; trial++) {
-    const t0 = performance.now();
-    const payload = deflated ? deflate(input, 9) : input;
-    encoded = base122Encode(payload);
-    const t1 = performance.now();
-    decoded = inflateIfNeeded(base122Decode(encoded), deflated);
-    const t2 = performance.now();
-    encodeTimes.push(t1 - t0);
-    decodeTimes.push(t2 - t1);
-    if (!sameBytes(decoded, input)) throw new Error('base122 roundtrip mismatch');
-  }
-
-  return {
-    input: '',
-    deflated,
-    method: 'base122',
-    utf8Bytes: encoded.length,
-    utf16Units: new TextDecoder('utf-8').decode(encoded).length,
-    encodeMs: median(encodeTimes),
-    decodeMs: median(decodeTimes),
-  };
-}
-
-function runUtfpack(
-  input: Uint8Array,
-  profile: Profile,
-  deflated: boolean,
-  method: string,
-): Result {
-  const encodeTimes: number[] = [];
-  const decodeTimes: number[] = [];
-  let text = '';
-  let decoded: Uint8Array = new Uint8Array(0);
-
-  for (let trial = 0; trial < 3; trial++) {
-    const t0 = performance.now();
-    text = encode(input, { profile, compress: deflated ? true : false, level: 9 });
-    const t1 = performance.now();
-    decoded = decode(text, { profile });
-    const t2 = performance.now();
-    encodeTimes.push(t1 - t0);
-    decodeTimes.push(t2 - t1);
-    if (!sameBytes(decoded, input)) throw new Error(`${method} roundtrip mismatch`);
-  }
-
-  return {
-    input: '',
-    deflated,
-    method,
-    utf8Bytes: Buffer.byteLength(text, 'utf8'),
-    utf16Units: text.length,
-    encodeMs: median(encodeTimes),
-    decodeMs: median(decodeTimes),
-  };
-}
-
-function runInput(name: string, input: Uint8Array): Result[] {
-  const results: Result[] = [];
-  for (const deflated of [false, true]) {
-    for (const result of [
-      runBase64(input, deflated),
-      runBase122(input, deflated),
-      runUtfpack(input, chars, deflated, 'utfpack chars'),
-      runUtfpack(input, bytes, deflated, 'utfpack bytes'),
-    ]) {
-      result.input = name;
-      results.push(result);
+    const start = performance.now();
+    const output = decodePayload(format, text);
+    times.push(performance.now() - start);
+    if (!sameBytes(output, expected)) {
+      throw new Error(`${format} decode mismatch for ${payload.label}`);
     }
   }
-  return results;
+  return median(times);
 }
 
-function ratio(value: number, input: number): string {
-  return input === 0 ? '0.0000' : (value / input).toFixed(4);
-}
-
-function fixed(value: number, digits: number): string {
-  return value.toFixed(digits);
-}
-
-function main(): void {
-  const inputs: [string, Uint8Array][] = [
-    ['random', randomInput()],
-    ['english', repeatInput('The quick brown fox jumps over the lazy dog. ')],
-    ['json', jsonInput()],
-  ];
-
-  const results: Result[] = [];
-  for (const [name, data] of inputs) {
-    results.push(...runInput(name, data));
+function smallestTotal(
+  rows: FormatResult[],
+  runtime: Record<'base91' | 'base64' | 'utf8', number>,
+  gzip: boolean,
+): { format: FormatName; total: number } {
+  let best: { format: FormatName; total: number } | undefined;
+  for (const row of rows) {
+    if (!RUNTIME_FORMATS.includes(row.format)) continue;
+    const runtimeBytes = runtime[row.format as 'base91' | 'base64' | 'utf8'];
+    const total = runtimeBytes + (gzip ? row.gzip : row.utf8.bytes);
+    if (best === undefined || total < best.total) best = { format: row.format, total };
   }
+  if (best === undefined) throw new Error('no runtime formats');
+  return best;
+}
 
-  console.log('## Benchmarks');
+async function main(): Promise<void> {
+  const payloads = buildPayloads();
+  const runtime = await runtimeSizes();
+
+  console.log('## Decode runtime size (minified ESM)');
+  console.log();
+  console.log('| Metric | base64 | base91 | utf8 |');
+  console.log('|---|---:|---:|---:|');
+  console.log(
+    `| Decode runtime bytes | ${runtime.base64} | ${runtime.base91} | ${runtime.utf8} |`,
+  );
+  console.log();
+
+  const measured = payloads.map((payload) => ({
+    payload,
+    rows: measurePayload(payload),
+  }));
+
+  console.log('## Minified `export default` module size');
   console.log();
   console.log(
-    '| Input | Deflate | Method | UTF-8 bytes | UTF-8 / input | UTF-16 units | UTF-16 / input | Encode ms | Decode ms |',
+    '| Payload | Format | default charset | utf8 charset | gzip -9 | brotli 11 |',
   );
-  console.log('|---|---|---|---:|---:|---:|---:|---:|---:|');
-  for (const r of results) {
+  console.log('|---|---|---:|---:|---:|---:|');
+  for (const { payload, rows } of measured) {
+    for (const row of rows) {
+      console.log(
+        `| ${payload.label} (${payload.z.length} B) | ${row.format} | ${cell(
+          row.identity.bytes,
+          payload.z.length,
+        )} | ${cell(row.utf8.bytes, payload.z.length)} | ${cell(
+          row.gzip,
+          payload.z.length,
+        )} | ${cell(row.brotli, payload.z.length)} |`,
+      );
+    }
+  }
+  console.log();
+
+  console.log('## Smallest total (runtime + string)');
+  console.log();
+  console.log('| Payload | Uncompressed | gzip -9 |');
+  console.log('|---|---|---|');
+  for (const { payload, rows } of measured) {
+    const raw = smallestTotal(rows, runtime, false);
+    const zipped = smallestTotal(rows, runtime, true);
     console.log(
-      `| ${r.input} | ${r.deflated ? 'yes' : 'no'} | ${r.method} | ${r.utf8Bytes} | ${ratio(
-        r.utf8Bytes,
-        SIZE,
-      )} | ${r.utf16Units} | ${ratio(r.utf16Units, SIZE)} | ${fixed(r.encodeMs, 1)} | ${fixed(
-        r.decodeMs,
-        1,
-      )} |`,
+      `| ${payload.label} | ${raw.format} (${raw.total} B) | ${zipped.format} (${zipped.total} B) |`,
     );
   }
   console.log();
-
-  const checks: [string, number, number, boolean][] = [];
-  const get = (input: string, deflated: boolean, method: string): Result => {
-    const found = results.find(
-      (r) => r.input === input && r.deflated === deflated && r.method === method,
-    );
-    if (found === undefined) throw new Error(`missing result: ${input}/${method}`);
-    return found;
-  };
-
-  const randomChars = get('random', false, 'utfpack chars');
-  const randomBytes = get('random', false, 'utfpack bytes');
-  checks.push([
-    'random, no deflate: utfpack chars UTF-16 units <= 0.53 x input bytes',
-    randomChars.utf16Units,
-    0.53 * SIZE,
-    randomChars.utf16Units <= 0.53 * SIZE,
-  ]);
-  checks.push([
-    'random, no deflate: utfpack bytes UTF-8 bytes <= 1.13 x input bytes',
-    randomBytes.utf8Bytes,
-    1.13 * SIZE,
-    randomBytes.utf8Bytes <= 1.13 * SIZE,
-  ]);
-
-  for (const r of results) {
-    if (r.method !== 'utfpack chars' && r.method !== 'utfpack bytes') continue;
-    checks.push([
-      `${r.input}, ${r.deflated ? 'deflate' : 'no deflate'}: ${r.method} decode <= 1000 ms`,
-      r.decodeMs,
-      1000,
-      r.decodeMs <= 1000,
-    ]);
-    checks.push([
-      `${r.input}, ${r.deflated ? 'deflate' : 'no deflate'}: ${r.method} encode <= 5000 ms`,
-      r.encodeMs,
-      5000,
-      r.encodeMs <= 5000,
-    ]);
-  }
-
-  console.log('## Thresholds');
+  console.log('base122 is a size reference only and is excluded from the totals.');
   console.log();
-  console.log('| Check | Measured | Limit | Result |');
-  console.log('|---|---:|---:|---|');
+
+  const big = measured[measured.length - 1];
+  console.log(`## Decode time (${big.payload.label}, median of 3)`);
+  console.log();
+  console.log('| Format | Median ms | Result |');
+  console.log('|---|---:|---|');
   let failed = false;
-  for (const [label, value, limit, pass] of checks) {
+  for (const row of big.rows) {
+    const ms = speed(big.payload, row.format, row.text);
+    const pass = ms <= MAX_DECODE_MS;
     if (!pass) failed = true;
-    console.log(`| ${label} | ${fixed(value, 1)} | ${fixed(limit, 1)} | ${pass ? 'PASS' : 'FAIL'} |`);
+    console.log(`| ${row.format} | ${ms.toFixed(1)} | ${pass ? 'PASS' : 'FAIL'} |`);
   }
   console.log();
-
-  console.log('## Measured density (random 1 MiB, no deflate)');
-  console.log();
-  console.log('| Method | bits / UTF-8 byte | bits / UTF-16 unit |');
-  console.log('|---|---:|---:|');
-  for (const r of results) {
-    if (r.input !== 'random' || r.deflated) continue;
-    console.log(
-      `| ${r.method} | ${fixed((8 * SIZE) / r.utf8Bytes, 3)} | ${fixed(
-        (8 * SIZE) / r.utf16Units,
-        3,
-      )} |`,
-    );
-  }
 
   if (failed) process.exitCode = 1;
 }
 
-main();
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(message);
+  process.exitCode = 1;
+});

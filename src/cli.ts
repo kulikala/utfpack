@@ -1,168 +1,187 @@
 import { readFileSync, writeFileSync } from 'node:fs';
-import { encode, decode, chars, bytes, UtfpackError } from './index.ts';
-import type { Profile } from './profiles.ts';
-import { deflate } from './deflate.ts';
-import { encode as base122Encode } from './base122.ts';
+import {
+  brotliCompressSync,
+  constants,
+  deflateRawSync,
+  gzipSync,
+  inflateRawSync,
+} from 'node:zlib';
+import { encode } from './encode.ts';
+import type { Format } from './encode.ts';
+import { encode91, decode91 } from './base91.ts';
+import { decodeBytes, encodeBytes } from './engine.ts';
+import { frame, unframe } from './frame.ts';
+import { utf8 } from './profiles.ts';
+import { encode as encode122 } from './base122.ts';
 
-type Command = 'encode' | 'decode' | 'stats';
+const FORMATS: readonly Format[] = ['base91', 'base64', 'utf8'];
 
 interface Options {
   input: string;
   output?: string;
-  profile: Profile;
-  noCompress: boolean;
+  format: Format;
   level: number;
+  module: boolean;
 }
 
-function resolveProfile(value: string): Profile {
-  if (value === 'chars') return chars;
-  if (value === 'bytes') return bytes;
-  throw new Error(`unknown profile: ${value}`);
+function parseFormat(value: string): Format {
+  if ((FORMATS as readonly string[]).includes(value)) return value as Format;
+  throw new Error(`utfpack: unknown format: ${value}`);
 }
 
 function parseLevel(value: string): number {
-  const level = Number(value);
-  if (!Number.isInteger(level) || level < 1 || level > 9) {
-    throw new Error(`invalid level: ${value}`);
-  }
-  return level;
+  if (!/^[1-9]$/.test(value)) throw new Error(`utfpack: invalid level: ${value}`);
+  return Number(value);
 }
 
-function parseArgs(args: string[]): { command: Command; options: Options } {
-  const command = args[0];
-  if (command !== 'encode' && command !== 'decode' && command !== 'stats') {
-    throw new Error(`unknown subcommand: ${command ?? '(none)'}`);
-  }
-
+function parseOptions(args: string[], allowLevel: boolean, allowModule: boolean): Options {
   let input: string | undefined;
   let output: string | undefined;
-  let profile: Profile = chars;
-  let noCompress = false;
+  let format: Format = 'base91';
   let level = 9;
+  let module = false;
 
-  for (let i = 1; i < args.length; i++) {
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '-o' || arg === '--out') {
-      if (command === 'stats') throw new Error(`${arg} is not valid with stats`);
+    if (arg === '-o') {
       const value = args[++i];
-      if (value === undefined) throw new Error(`${arg} requires a path`);
+      if (value === undefined) throw new Error('utfpack: -o requires a path');
       output = value;
-    } else if (arg === '--profile') {
-      if (command === 'stats') throw new Error('--profile is not valid with stats');
+    } else if (arg === '--format') {
       const value = args[++i];
-      if (value === undefined) throw new Error('--profile requires chars or bytes');
-      profile = resolveProfile(value);
-    } else if (arg === '--no-compress') {
-      if (command !== 'encode') throw new Error('--no-compress is only valid with encode');
-      noCompress = true;
+      if (value === undefined) throw new Error('utfpack: --format requires a value');
+      format = parseFormat(value);
     } else if (arg === '--level') {
-      if (command !== 'encode') throw new Error('--level is only valid with encode');
+      if (!allowLevel) throw new Error(`utfpack: unknown option: ${arg}`);
       const value = args[++i];
-      if (value === undefined) throw new Error('--level requires 1-9');
+      if (value === undefined) throw new Error('utfpack: --level requires a value');
       level = parseLevel(value);
-    } else if (arg.startsWith('-')) {
-      throw new Error(`unknown option: ${arg}`);
-    } else if (input === undefined) {
-      input = arg;
+    } else if (arg === '--module') {
+      if (!allowModule) throw new Error(`utfpack: unknown option: ${arg}`);
+      module = true;
+    } else if (arg.startsWith('-') && arg !== '-') {
+      throw new Error(`utfpack: unknown option: ${arg}`);
     } else {
-      throw new Error(`unexpected argument: ${arg}`);
+      if (input !== undefined) throw new Error(`utfpack: unexpected argument: ${arg}`);
+      input = arg;
     }
   }
 
-  if (input === undefined) throw new Error('missing input file');
-  return { command, options: { input, output, profile, noCompress, level } };
+  if (input === undefined) throw new Error('utfpack: missing input file');
+  return { input, output, format, level, module };
 }
 
-function writeOutput(data: Uint8Array | string, output?: string): void {
-  if (output !== undefined) {
-    writeFileSync(output, data);
+function writeOutput(value: string | Uint8Array, output?: string): void {
+  if (output === undefined) {
+    process.stdout.write(value);
+  } else if (typeof value === 'string') {
+    writeFileSync(output, value, 'utf8');
   } else {
-    process.stdout.write(data);
+    writeFileSync(output, value);
   }
 }
 
-function utf16Length(text: string): number {
-  return text.length;
-}
-
-function utf8Length(text: string): number {
-  return Buffer.byteLength(text, 'utf8');
-}
-
-function ratio(value: number, input: number): string {
-  return input === 0 ? '0.0000' : (value / input).toFixed(4);
-}
-
-function statsRow(name: string, utf8Bytes: number, utf16Units: number, inputBytes: number): string {
-  return `| ${name} | ${utf8Bytes} | ${ratio(utf8Bytes, inputBytes)} | ${utf16Units} | ${ratio(utf16Units, inputBytes)} |`;
-}
-
-function printStatsBlock(
-  title: string,
-  data: Uint8Array,
-  base64Text: string,
-  base122Bytes: Uint8Array,
-  charsText: string,
-  bytesText: string,
-): void {
-  const inputBytes = data.length;
-  const base122Text = new TextDecoder('utf-8').decode(base122Bytes);
-  console.log(`### ${title}`);
-  console.log();
-  console.log('| Method | UTF-8 bytes | UTF-8 / input | UTF-16 units | UTF-16 / input |');
-  console.log('|---|---:|---:|---:|---:|');
-  console.log(statsRow('base64', utf8Length(base64Text), utf16Length(base64Text), inputBytes));
-  console.log(statsRow('base122', base122Bytes.length, utf16Length(base122Text), inputBytes));
-  console.log(statsRow('utfpack chars', utf8Length(charsText), utf16Length(charsText), inputBytes));
-  console.log(statsRow('utfpack bytes', utf8Length(bytesText), utf16Length(bytesText), inputBytes));
-  console.log();
-}
-
-function run(command: Command, options: Options): void {
-  const { input, output, profile, noCompress, level } = options;
-
-  if (command === 'encode') {
-    const data = readFileSync(input);
-    const text = encode(data, { profile, compress: !noCompress, level });
-    writeOutput(text, output);
-    return;
+function decodeInput(format: Format, text: string): Uint8Array<ArrayBuffer> {
+  switch (format) {
+    case 'base91': {
+      const z = decode91(text);
+      return new Uint8Array(inflateRawSync(z));
+    }
+    case 'base64': {
+      const z = Buffer.from(text, 'base64');
+      return new Uint8Array(inflateRawSync(z));
+    }
+    case 'utf8': {
+      const { deflated, body } = unframe(decodeBytes(utf8, text));
+      return deflated ? new Uint8Array(inflateRawSync(body)) : new Uint8Array(body);
+    }
   }
+}
 
-  if (command === 'decode') {
-    const text = readFileSync(input, 'utf8').replace(/\r?\n$/, '');
-    const data = decode(text, { profile });
-    writeOutput(data, output);
-    return;
+function readDecodeInput(path: string): string {
+  let text = readFileSync(path, 'utf8');
+  text = text.replace(/(?:\r?\n)+$/, '');
+  if (text.startsWith('export default "') && text.endsWith('";')) {
+    text = text.slice('export default "'.length, -2);
   }
+  return text;
+}
+
+function encodeCommand(args: string[]): void {
+  const opts = parseOptions(args, true, true);
+  const data = readFileSync(opts.input);
+  const text = encode(data, { format: opts.format, level: opts.level });
+  const output = opts.module ? `export default ${JSON.stringify(text)};\n` : text;
+  writeOutput(output, opts.output);
+}
+
+function decodeCommand(args: string[]): void {
+  const opts = parseOptions(args, false, false);
+  const bytes = decodeInput(opts.format, readDecodeInput(opts.input));
+  writeOutput(bytes, opts.output);
+}
+
+function compressed(bytes: Uint8Array, quality: number): number {
+  return brotliCompressSync(bytes, {
+    params: { [constants.BROTLI_PARAM_QUALITY]: quality },
+  }).length;
+}
+
+function statsCommand(args: string[]): void {
+  let input: string | undefined;
+  for (const arg of args) {
+    if (arg.startsWith('-') && arg !== '-') {
+      throw new Error(`utfpack: unknown option: ${arg}`);
+    }
+    if (input !== undefined) throw new Error(`utfpack: unexpected argument: ${arg}`);
+    input = arg;
+  }
+  if (input === undefined) throw new Error('utfpack: missing input file');
 
   const data = readFileSync(input);
+  const z = deflateRawSync(data, { level: 9 });
+  const rows: [string, Uint8Array<ArrayBuffer>][] = [
+    ['base64', new Uint8Array(Buffer.from(z.toString('base64'), 'utf8'))],
+    ['base91', new Uint8Array(Buffer.from(encode91(z), 'utf8'))],
+    ['utf8', new Uint8Array(Buffer.from(encodeBytes(utf8, frame(utf8, z, true)), 'utf8'))],
+    ['base122', encode122(z)],
+  ];
 
-  const rawBase64 = Buffer.from(data).toString('base64');
-  const rawBase122 = base122Encode(data);
-  const rawChars = encode(data, { profile: chars, compress: false });
-  const rawBytes = encode(data, { profile: bytes, compress: false });
-  printStatsBlock('No deflate', data, rawBase64, rawBase122, rawChars, rawBytes);
-
-  const compressed = deflate(data, 9);
-  const deflatedBase64 = Buffer.from(compressed).toString('base64');
-  const deflatedBase122 = base122Encode(compressed);
-  const deflatedChars = encode(data, { profile: chars, compress: true, level: 9 });
-  const deflatedBytes = encode(data, { profile: bytes, compress: true, level: 9 });
-  printStatsBlock('Deflate', data, deflatedBase64, deflatedBase122, deflatedChars, deflatedBytes);
+  console.log('| Format | string bytes (UTF-8) | vs deflated | gzip -9 | brotli 11 |');
+  console.log('|---|---:|---:|---:|---:|');
+  for (const [name, bytes] of rows) {
+    const ratio = z.length === 0 ? 0 : (bytes.length / z.length) * 100;
+    console.log(
+      `| ${name} | ${bytes.length} | ${ratio.toFixed(2)}% | ${gzipSync(bytes, {
+        level: 9,
+      }).length} | ${compressed(bytes, 11)} |`,
+    );
+  }
+  console.log(`deflate: ${data.length} -> ${z.length} bytes`);
 }
 
-function main(args: string[]): void {
-  try {
-    const { command, options } = parseArgs(args);
-    run(command, options);
-  } catch (err) {
-    if (err instanceof UtfpackError) {
-      process.stderr.write(`utfpack: ${err.code}\n`);
-    } else {
-      process.stderr.write(`utfpack: ${err instanceof Error ? err.message : String(err)}\n`);
-    }
-    process.exitCode = 1;
+function main(argv: string[]): void {
+  const [command, ...args] = argv;
+  if (command === undefined) throw new Error('utfpack: missing command');
+  switch (command) {
+    case 'encode':
+      encodeCommand(args);
+      break;
+    case 'decode':
+      decodeCommand(args);
+      break;
+    case 'stats':
+      statsCommand(args);
+      break;
+    default:
+      throw new Error(`utfpack: unknown command: ${command}`);
   }
 }
 
-main(process.argv.slice(2));
+try {
+  main(process.argv.slice(2));
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(message.split('\n')[0]);
+  process.exitCode = 1;
+}

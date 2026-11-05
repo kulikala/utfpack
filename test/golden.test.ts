@@ -1,18 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
-import { encode, decode } from '../src/index.ts';
-import { chars, bytes } from '../src/profiles.ts';
-import type { Profile } from '../src/profiles.ts';
+import { encode91, decode91 } from '../src/base91.ts';
+import { encodeBytes, decodeBytes } from '../src/engine.ts';
+import { frame, unframe } from '../src/frame.ts';
+import { utf8 } from '../src/profiles.ts';
 
 interface GoldenCase {
   hex: string;
   text: string;
-  compress: boolean;
 }
 
 interface Golden {
-  chars: GoldenCase[];
-  bytes: GoldenCase[];
+  base91: GoldenCase[];
+  utf8: GoldenCase[];
 }
 
 function loadGolden(): Golden {
@@ -29,21 +29,23 @@ function fromHex(hex: string): Uint8Array {
 }
 
 describe('golden vectors', () => {
-  const profiles: [keyof Golden, Profile][] = [
-    ['chars', chars],
-    ['bytes', bytes],
-  ];
+  const golden = loadGolden();
 
-  for (const [key, profile] of profiles) {
-    test(`${key}: encode with compress false and decode`, () => {
-      const golden = loadGolden();
-      expect(golden[key]).toHaveLength(3);
-      for (const item of golden[key]) {
-        expect(item.compress).toBe(false);
-        const data = fromHex(item.hex);
-        expect(encode(data, { profile, compress: false })).toBe(item.text);
-        expect(decode(item.text, { profile })).toEqual(data);
-      }
-    });
-  }
+  test('base91: encode and decode', () => {
+    expect(golden.base91).toHaveLength(7);
+    for (const item of golden.base91) {
+      const data = fromHex(item.hex);
+      expect(encode91(data)).toBe(item.text);
+      expect(decode91(item.text)).toEqual(data);
+    }
+  });
+
+  test('utf8: enumerative format and frame', () => {
+    expect(golden.utf8).toHaveLength(7);
+    for (const item of golden.utf8) {
+      const data = fromHex(item.hex);
+      expect(encodeBytes(utf8, frame(utf8, data, false))).toBe(item.text);
+      expect(unframe(decodeBytes(utf8, item.text)).body).toEqual(data);
+    }
+  });
 });

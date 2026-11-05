@@ -1,47 +1,49 @@
 #!/usr/bin/env python3
-"""Generate test/golden.json from the generated tables.
+"""Generate test/golden.json with an independent Python implementation.
 
-This is an independent Python implementation of the D-1 enumerative coder and
-the D-2 header/framing rules.  Run with: python3 -I scripts/golden.py
+Covers the base91 format (D-1) and the utf8 enumerative format (D-3) without
+deflate.  Run with: python3 -I scripts/golden.py
 """
 
 import json
 import random
-import re
 import sys
 from bisect import bisect_right
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TABLES = ROOT / "src" / "tables"
 OUT = ROOT / "test" / "golden.json"
 
-SEED = 20261022
+SEED = 20261106
+
+ALPHABET = "".join(
+    chr(cp) for cp in range(0x20, 0x7F) if cp not in (0x22, 0x3C, 0x5C, 0x60)
+)
 
 
-def read_text(filename):
-    return (TABLES / filename).read_text(encoding="utf-8")
-
-
-def read_count(name, filename):
-    m = re.search(r"export const %s = (\d+)" % re.escape(name), read_text(filename))
-    if not m:
-        raise SystemExit("error: %s not found in %s" % (name, filename))
-    return int(m.group(1))
-
-
-def read_array(name, filename):
-    m = re.search(
-        r"export const %s(?::\s*number\[\])?\s*=\s*\[([^\]]*)\]" % re.escape(name),
-        read_text(filename),
-        re.S,
-    )
-    if not m:
-        raise SystemExit("error: %s not found in %s" % (name, filename))
-    values = [int(x) for x in re.findall(r"-?\d+", m.group(1))]
-    if len(values) % 2 != 0:
-        raise SystemExit("error: %s has an odd number of values" % name)
-    return values
+def base91_encode(data):
+    b = 0
+    n = 0
+    out = []
+    for byte in data:
+        b |= byte << n
+        n += 8
+        if n > 13:
+            v = b & 8191
+            if v > 88:
+                b >>= 13
+                n -= 13
+            else:
+                v = b & 16383
+                b >>= 14
+                n -= 14
+            out.append(ALPHABET[v % 91])
+            out.append(ALPHABET[v // 91])
+    if n:
+        out.append(ALPHABET[b % 91])
+        if n > 7 or b > 90:
+            out.append(ALPHABET[b // 91])
+    return "".join(out)
 
 
 class Alphabet:
@@ -121,8 +123,7 @@ class Engine:
         self.off = off
 
     def tail_length(self, r):
-        """Minimal L' with a(L') >= 256^r, and k' = floor(log256 a(L'))."""
-        target = 256 ** r
+        target = 256**r
         lo, hi = 1, self.L
         if self.a[hi] < target:
             raise SystemExit("error: no tail length for r=%d" % r)
@@ -143,7 +144,6 @@ class Engine:
         return k - r
 
     def encode_x(self, m, X):
-        """Encode X as a length-m symbol list [(class, index), ...]."""
         symbols = []
         while m > 0:
             row = self.off[m]
@@ -170,7 +170,6 @@ class Engine:
         return X, m
 
     def encode(self, data):
-        """Encode the framed byte string B (including the 1-byte header)."""
         chunks = []
         n = len(data)
         q, r = divmod(n, self.K)
@@ -197,11 +196,10 @@ class Engine:
             back, m = self.decode_symbols(symbols)
             if m != Lp or back != X:
                 raise SystemExit("error: encode/decode mismatch")
-            if X >= 256 ** k:
+            if X >= 256**k:
                 raise SystemExit("error: value does not fit k bytes")
 
     def decode(self, text, pad):
-        """Decode text to the framed byte string, dropping the trailing pad."""
         chunks = []
         current = []
         width = 0
@@ -227,7 +225,7 @@ class Engine:
             m = sum(self.w[i] for i, _ in symbols)
             X, _ = self.decode_symbols(symbols)
             k = log256_floor(self.a[m])
-            if X >= 256 ** k:
+            if X >= 256**k:
                 raise SystemExit("error: decoded value does not fit k bytes")
             out += X.to_bytes(k, "big")
         if pad:
@@ -241,61 +239,67 @@ def build_header(deflated, pad, version=0):
     return (version << 4) | ((1 if deflated else 0) << 2) | (pad & 0x03)
 
 
-def build_profiles():
-    chars_count = read_count("CHARS_COUNT", "chars.ts")
-    chars_ranges = read_array("CHARS_RANGES", "chars.ts")
-    chars = Profile(
-        "chars", [chars_count], [1], [chars_ranges], 256
+def build_utf8_profile():
+    return Profile(
+        "utf8",
+        [91, 1888, 61403],
+        [1, 2, 3],
+        [
+            [0x20, 2, 0x23, 25, 0x3D, 31, 0x5D, 3, 0x61, 30],
+            [0xA0, 1888],
+            [
+                0x800,
+                0x1828,
+                0x202A,
+                0xB7D6,
+                0xE000,
+                0x1DD0,
+                0xFDF0,
+                0x10F,
+                0xFF00,
+                0xFE,
+            ],
+        ],
+        1024,
     )
-
-    counts = [read_count("BYTES_COUNT_%d" % i, "bytes.ts") for i in range(1, 5)]
-    ranges = [read_array("BYTES_RANGES_%d" % i, "bytes.ts") for i in range(1, 5)]
-    byte_profile = Profile("bytes", counts, [1, 2, 3, 4], ranges, 1024)
-    return [chars, byte_profile]
 
 
 def main():
-    profiles = build_profiles()
-    expected_k = {"chars": 488, "bytes": 910}
-    rng = random.Random(SEED)
-    result = {}
+    profile = build_utf8_profile()
+    engine = Engine(profile)
+    K = engine.K
+    lengths = [0, 1, 2, 13, 14, 100, K + 1]
 
-    for profile in profiles:
-        engine = Engine(profile)
-        if engine.K != expected_k[profile.name]:
+    rng = random.Random(SEED)
+    result = {"base91": [], "utf8": []}
+
+    for length in lengths:
+        data = bytes(rng.randrange(256) for _ in range(length))
+        result["base91"].append(
+            {"hex": data.hex(), "text": base91_encode(data)}
+        )
+
+        n = len(data) + 1
+        pad = engine.pad_for(n)
+        header = build_header(False, pad)
+        framed = bytes([header]) + data
+        text, used_pad, chunks = engine.encode(framed)
+        if used_pad != pad:
             raise SystemExit(
-                "error: %s K=%d, expected %d"
-                % (profile.name, engine.K, expected_k[profile.name])
+                "error: utf8 pad mismatch (%d != %d)" % (used_pad, pad)
             )
-        entries = []
-        for length in (0, 1, engine.K + 1):
-            data = bytes(rng.randrange(256) for _ in range(length))
-            n = len(data) + 1
-            pad = engine.pad_for(n)
-            header = build_header(False, pad)
-            framed = bytes([header]) + data
-            text, used_pad, chunks = engine.encode(framed)
-            if used_pad != pad:
-                raise SystemExit(
-                    "error: %s pad mismatch (%d != %d)"
-                    % (profile.name, used_pad, pad)
-                )
-            engine.verify(chunks)
-            if engine.decode(text, pad) != framed:
-                raise SystemExit("error: %s roundtrip failed" % profile.name)
-            entries.append({"hex": data.hex(), "text": text, "compress": False})
-        result[profile.name] = entries
+        engine.verify(chunks)
+        if engine.decode(text, pad) != framed:
+            raise SystemExit("error: utf8 roundtrip failed")
+        result["utf8"].append({"hex": data.hex(), "text": text})
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=True, indent=2)
         f.write("\n")
 
-    for profile in profiles:
-        engine = Engine(profile)
-        pads = [engine.pad_for(len(bytes.fromhex(e["hex"])) + 1) for e in result[profile.name]]
-        lengths = [len(e["hex"]) // 2 for e in result[profile.name]]
-        print("%s: K=%d, lengths=%s, pads=%s" % (profile.name, engine.K, lengths, pads))
+    print("alphabet: %d chars" % len(ALPHABET))
+    print("utf8: K=%d, lengths=%s" % (K, lengths))
     print("wrote %s" % OUT.relative_to(ROOT))
     return 0
 
