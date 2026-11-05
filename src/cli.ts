@@ -159,13 +159,19 @@ function statsCommand(args: string[]): void {
     ['base122', encode122(z)],
   ];
 
-  console.log('| Format | string bytes (UTF-8) | vs deflated | gzip -9 | brotli 11 |');
-  console.log('|---|---:|---:|---:|---:|');
+  console.log(`input: ${data.length} bytes`);
+  console.log(`deflated (level 9): ${z.length} bytes`);
+  console.log(
+    '| Format | string bytes (UTF-8) | vs input | vs deflated | gzip -9 | brotli 11 |',
+  );
+  console.log('|---|---:|---:|---:|---:|---:|');
   for (const [name, bytes] of rows) {
+    const vsInput = data.length === 0 ? 0 : (bytes.length / data.length) * 100 - 100;
+    const shownInput = `${vsInput >= 0 ? '+' : ''}${vsInput.toFixed(1)}%`;
     const ratio = z.length === 0 ? 0 : (bytes.length / z.length) * 100 - 100;
     const shown = `${ratio >= 0 ? '+' : ''}${ratio.toFixed(1)}%`;
     console.log(
-      `| ${name} | ${bytes.length} | ${shown} | ${gzipSync(bytes, {
+      `| ${name} | ${bytes.length} | ${shownInput} | ${shown} | ${gzipSync(bytes, {
         level: 9,
       }).length} | ${compressed(bytes, 11)} |`,
     );

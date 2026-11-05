@@ -1,8 +1,19 @@
 # utfpack
 
-Pass binary or JSON data to JavaScript running in the browser, as small as possible.
+utfpack embeds binary or JSON data in JavaScript as a compact text string. The data is deflated in Node, and the browser inflates it with the built-in `DecompressionStream('deflate-raw')`, so the page ships no inflate code.
 
-The data is deflated locally (Node, CLI), turned into a JavaScript-safe string, and shipped as UTF-8 text inside a `.js` file or JSON. In the browser the string is decoded and inflated with the built-in `DecompressionStream('deflate-raw')`, so the browser runtime contains no inflate code.
+## When to use
+
+utfpack is for data that has to live inside JavaScript: a single-file build, an inline `<script>`, a bookmarklet, a worker, or anything else where a separate request is not wanted or not possible.
+
+If you can fetch a separate file and the server compresses it, `fetch('data.json')` is simpler and about as small. Use that instead. For very small data the decoder (about 0.6 KB) can outweigh the saving.
+
+Terms used in this document:
+
+- **deflated data**: the bytes after deflate. Every percentage below is measured against this size.
+- **string**: the encoded text you ship, for example the value inside `export default "…";`.
+- **decoder**: the browser code from this package that your page ships.
+- **served compressed**: the HTTP response for the file that contains the string uses gzip or brotli.
 
 ## Install
 
@@ -12,11 +23,30 @@ npm install utfpack
 
 - Encoding needs Node >= 22.
 - The package is ESM only. TypeScript projects use `moduleResolution` `bundler` or `nodenext`.
-- The browser runtime needs `DecompressionStream` with `deflate-raw` (Chrome 103+, Firefox 113+, Safari 16.4+). `utfpack/sync` does not need it.
+- The decoder needs `DecompressionStream` with `deflate-raw` (Chrome 103+, Firefox 113+, Safari 16.4+). `utfpack/sync` does not need it.
 
 ## Quick start
 
-Encode a file with the CLI and write it as a JavaScript module:
+The format used to encode must match the entry point used to decode: a string made with `format: 'base64'` is decoded with `utfpack/base64`, a string made with `format: 'dense'` with `utfpack/dense`, and a base91 string (the default) with `utfpack`. There is no auto-detection. A mismatch fails with an invalid-character error or produces garbage.
+
+| Format | Entry point | Functions |
+|---|---|---|
+| `base91` (default) | `utfpack` | `decode`, `decodeText`, `decodeJSON` |
+| `base64` | `utfpack/base64` | `decode`, `decodeText`, `decodeJSON` |
+| `dense` | `utfpack/dense` | `decode`, `decodeText`, `decodeJSON` |
+| `base91` | `utfpack/sync` | `decodeSync`, `decodeTextSync`, `decodeJSONSync` |
+
+`decode` returns `Promise<Uint8Array>`, `decodeText` returns `Promise<string>` and `decodeJSON` returns `Promise<unknown>`. The `Sync` functions return the values directly. `utfpack/encode` is the Node-side encoder.
+
+The browser code below assumes a bundler or native ES modules. Without a bundler, an import map that points `utfpack` at `node_modules/utfpack/dist/index.js` works:
+
+```html
+<script type="importmap">
+  { "imports": { "utfpack": "/node_modules/utfpack/dist/index.js" } }
+</script>
+```
+
+**JSON.** Encode a file with the CLI and write it as a JavaScript module (the default format is base91):
 
 ```sh
 npx utfpack encode data.json --module -o data.js
@@ -31,156 +61,191 @@ import { decodeJSON } from 'utfpack';
 const value = await decodeJSON(data);
 ```
 
-Encode from Node:
+**Binary.** Encode any file the same way. `decode` returns the original bytes as a `Uint8Array`:
+
+```sh
+npx utfpack encode module.wasm --module -o module-data.js
+```
+
+```js
+import data from './module-data.js';
+import { decode } from 'utfpack';
+
+const bytes = await decode(data);
+const blob = new Blob([bytes]);                       // for example an image or a download
+const { instance } = await WebAssembly.instantiate(bytes); // or a WebAssembly module
+```
+
+**Node API.** `format` is `'base91'` (default), `'base64'` or `'dense'`. `level` is the deflate level, 1 to 9 (default 9).
 
 ```js
 import { encode, encodeText, encodeJSON } from 'utfpack/encode';
 
 encode(bytes, { format: 'base91', level: 9 }); // Uint8Array -> string
 encodeText('hello', { format: 'base64' });     // string -> string
-encodeJSON({ a: 1 }, { level: 6 });            // any JSON value -> string
+encodeJSON({ a: 1 }, { format: 'dense' });     // any JSON value -> string
 ```
 
-`format` is `'base91'` (default), `'base64'` or `'utf8'`. `level` is the deflate level, 1 to 9 (default 9).
-
-Browser entry points:
-
-| Entry point | Functions | Minified size | Use it when |
-|---|---|---:|---|
-| `utfpack` | `decode`, `decodeText`, `decodeJSON` | 581 bytes (`decode`), 551 bytes (`decodeJSON`) | Default. The string is base91. |
-| `utfpack/base64` | `decode`, `decodeText`, `decodeJSON` | 254 bytes | The file is served with gzip or brotli. |
-| `utfpack/utf8` | `decode`, `decodeText`, `decodeJSON` | 2807 bytes | The file is served uncompressed and the bundler keeps UTF-8. |
-| `utfpack/sync` | `decodeSync`, `decodeTextSync`, `decodeJSONSync` | 4199 bytes | The decode cannot be awaited. The string is base91. |
-
-`decode` returns `Promise<Uint8Array>`, `decodeText` returns `Promise<string>`, `decodeJSON` returns `Promise<unknown>`. The `Sync` variants return the values directly.
+`decodeText` decodes the bytes as UTF-8 and drops a leading BOM.
 
 ## Which format
 
-**base91 (default).** The alphabet is 91 printable ASCII characters. The string sits unescaped in a double-quoted JavaScript string, in JSON and in an inline `<script>`, and it survives bundlers with default settings. It adds about 23% over the deflated bytes, and under gzip it lands close to base64.
+The deflated data is turned into a string in one of three formats. The names below are explained once here:
 
-**base64.** Smallest when the file is served with gzip or brotli, because the encoding overhead almost disappears (see Theory). It has the smallest runtime, 254 bytes.
+- **base64** is the standard encoding with 64 characters.
+- **base91** uses 91 printable ASCII characters.
+- **dense** uses printable ASCII plus characters from U+00A0 to U+FFFF (see Theory).
+- **fflate** is a small JavaScript deflate library. Only `utfpack/sync` uses it, in place of `DecompressionStream`. `utfpack/sync` supports base91 strings only.
+- **base122** is an existing encoding that packs 7 bits into most UTF-8 bytes and uses control characters. It appears here only as a size reference and is not offered as a format.
 
-**utf8.** The densest format, about +17% over the deflated bytes. It pays off when the file is served uncompressed and the bundler keeps UTF-8 (esbuild `charset: 'utf8'`). With esbuild defaults the string grows by more than 80%, and under gzip it is larger than base64. The runtime is about 3 KB.
+Decision rule, checked in this order:
 
-**sync.** Decodes synchronously with fflate (about 4 KB). Use it when you cannot await.
+1. The decode cannot be awaited: `utfpack/sync` (base91 strings).
+2. The file is served compressed: `utfpack/base64`. It has the smallest decoder (255 bytes).
+3. The file is not served compressed, the bundler keeps non-ASCII characters, the `.js` file is served as UTF-8, and the deflated data is about 100 KiB or more: `utfpack/dense`. Below about 100 KiB of deflated data the larger decoder (2761 bytes) outweighs the denser string.
+4. Anything else, including unknown delivery and bundler settings: `utfpack` (base91). The string adds about 23% over the deflated data, is safe in a double-quoted JavaScript string, in JSON and in an inline `<script>`, and survives bundlers with default settings.
 
-Decision rule:
-
-- Served with gzip or brotli: `utfpack/base64`.
-- Served uncompressed and the bundler keeps UTF-8: `utfpack/utf8` for payloads of about 100 KB and up. Below that the larger runtime outweighs the denser string.
-- Anything else, including unknown delivery and bundler settings: `utfpack` (base91).
-- Synchronous decode required: `utfpack/sync`.
+To compare the formats on your own data, run `npx utfpack stats yourfile`.
 
 ## Theory
 
-How far can a string go? The answer depends on how the length is measured and on how the text is transported.
+This section is background. No action is needed to use the package.
 
-**Length in UTF-8 bytes.** Let `c1` to `c4` be the number of allowed characters whose UTF-8 encoding is 1 to 4 bytes long. The number of valid UTF-8 strings of `n` bytes grows as `λ^n`, where `λ` is the largest root of
+A string is shipped as UTF-8 bytes, so the question is how many bits of data one byte of text can carry. If a string carries `bits per byte` bits in each byte, then
+
+```
+overhead = 8 / (bits per byte) − 1
+```
+
+over the deflated data. base64 carries exactly 6 bits per character, and each character is one byte, so its overhead is 8 / 6 − 1 = +33.3%.
+
+For a string alphabet, let `c1` to `c4` be the number of allowed characters whose UTF-8 encoding is 1 to 4 bytes long. The number of valid strings of `n` bytes grows as `λ^n`, where `λ` is the largest root of
 
 ```
 λ^4 = c1·λ^3 + c2·λ^2 + c3·λ + c4
 ```
 
-A string carries at most `log2 λ` bits per byte. Even with every Unicode scalar value allowed, a UTF-8 string carries at most 7.18 bits per byte, which is +11.5% over the raw bytes. The alphabet that base122 uses tops out at +12.3%, and base122 itself reaches +14.3%.
+and a string carries at most `log2 λ` bits per byte. Even with every Unicode scalar value allowed, the limit is 7.18 bits per byte, which is +11.5% over the deflated data.
+
+base122 is an existing encoding that packs 7 bits into most UTF-8 bytes. It uses a smaller alphabet (the "base122 exclusions" row) that tops out at +12.3%, and base122 itself reaches +14.3%.
+
+Output of `python3 -I scripts/theory.py`:
 
 | Alphabet | λ | bits/byte | UTF-8 overhead |
 |---|---:|---:|---:|
 | All Unicode scalar values | 144.57 | 7.176 | +11.5% |
 | base122 exclusions | 139.33 | 7.122 | +12.3% |
-| utfpack `utf8` | 112.61 | 6.815 | +17.4% |
+| utfpack `dense` | 112.61 | 6.815 | +17.4% |
 | utfpack `base91` | 91.00 | 6.508 | +22.9% |
 | base122 (7 bits) | 128.00 | 7.000 | +14.3% |
 | base64 (6 bits) | 64.00 | 6.000 | +33.3% |
 
-**Length in characters.** Measured in UTF-16 code units, an alphabet of `N` characters carries at most `log2 N` bits per character.
+**The dense alphabet.** In plain words: printable ASCII, plus every character from U+00A0 to U+FFFF. The exact set is 91 ASCII characters (the base91 alphabet), 1,888 characters from U+00A0 to U+07FF (two bytes in UTF-8) and 61,403 characters from U+0800 to U+FFFF (three bytes). These are left out:
 
-**The utf8 format.** It uses the 91 ASCII characters of base91, U+00A0 to U+07FF, and U+0800 to U+FFFF without surrogates, U+2028, U+2029, U+FEFF and noncharacters (61,403 characters). Control characters are left out because esbuild escapes them, and U+2028, U+2029 and U+FEFF are left out for the same reason; an escaped character takes several bytes in the output.
+- ASCII `"`, `\`, `<`, backtick and DEL, and the control characters below U+0020, so the string needs no escaping in a JavaScript string, JSON or an inline `<script>`.
+- The control characters U+0080 to U+009F, and U+2028, U+2029 and U+FEFF. esbuild escapes them, and an escaped character takes several bytes in the output.
+- Surrogates (U+D800 to U+DFFF) and noncharacters (U+FDD0 to U+FDEF, U+FFFE, U+FFFF). They are not safe in UTF-8 text.
 
-**Transport.** Under HTTP gzip or brotli, an alphabet whose size is a power of two, such as base64, loses almost all of its overhead: the compressor sees 6 bits of entropy in every 8-bit byte and removes the padding. At 1 MiB, base64 is +33.3% uncompressed, +1.0% under gzip and +0.0% under brotli. base91 is +22.9% uncompressed, +1.3% under gzip and +0.9% under brotli. The utf8 format with `charset: 'utf8'` is +17.4% uncompressed, +11.0% under gzip and +0.6% under brotli. Dense encodings therefore matter for uncompressed delivery.
+**Why served compressed changes the result.** All 64 base64 characters appear about equally often in deflated data. gzip and brotli write each character with an entropy code of about 6 bits, so they recover almost the whole +33.3%. base91 characters carry log2 91 ≈ 6.5 bits each, which does not pack as neatly into whole codes, so more of its overhead remains. At 1 MiB of deflated data, measured on the string after esbuild with `charset: 'utf8'`:
+
+| Format | Not compressed | gzip -9 | brotli 11 |
+|---|---:|---:|---:|
+| base64 | +33.3% | +1.0% | +0.0% |
+| base91 | +22.9% | +1.3% | +0.9% |
+| dense | +17.4% | +11.0% | +0.6% |
+
+Dense strings are therefore for files that are not served compressed.
+
+**Length in characters.** It matters only for the in-memory length of the string in JavaScript: an alphabet of `N` characters carries at most `log2 N` bits per character.
 
 ## Benchmarks
 
-Payload: JSON-like data, deflated to about 1 KiB, 10 KiB, 100 KiB and 1 MiB. The percentage in each cell is the growth over the deflated payload. Measured on an Apple M3 Max (Darwin arm64) with Node v26.12.0. base122 is a size reference only.
+The scripts live in the repository (`scripts/size.ts`, `scripts/bench.ts`, `scripts/theory.py`), not in the npm package. Run `npm run size` and `npm run bench` one after the other, because both rebuild `dist`.
 
-Produced by `npm run size`:
+The payload is JSON-like rows (an id, a name, a score and three tags per row), deflated at level 9 to about 1 KiB, 10 KiB, 100 KiB and 1 MiB. Every percentage is the growth over the deflated data. Measured on an Apple M3 Max (arm64) with Node v26.12.0. base122 is a size reference only.
 
-| Import | Minified bytes | gzip -9 |
+**Decoder size** (`npm run size`). The decoder is bundled and minified with esbuild; `gzip -9` is that file gzipped.
+
+| Entry | Minified bytes | gzip -9 |
 |---|---:|---:|
-| `decode` from `utfpack` | 581 | 421 |
-| `decodeJSON` from `utfpack` | 551 | 411 |
-| `decode` from `utfpack/base64` | 254 | 207 |
-| `decode` from `utfpack/utf8` | 2807 | 1381 |
-| `decodeSync` from `utfpack/sync` | 4199 | 2193 |
+| `decode` from `utfpack` | 582 | 420 |
+| `decodeJSON` from `utfpack` | 557 | 416 |
+| `decode` from `utfpack/base64` | 255 | 206 |
+| `decode` from `utfpack/dense` | 2761 | 1367 |
+| `decodeSync` from `utfpack/sync` | 4261 | 2204 |
 
-Produced by `npm run bench`.
+**String size** (`npm run bench`). Each row is one payload and one format. The payload column gives the deflated size. The string is wrapped as `export default "…";` and minified with esbuild:
 
-Decode runtime size (minified ESM):
+- `default charset`: esbuild with default settings, which escapes non-ASCII characters as `\u` sequences.
+- `utf8 charset`: esbuild with `charset: 'utf8'`, which keeps them.
+- `gzip -9` and `brotli 11`: the `utf8 charset` output compressed, as when the file is served compressed.
 
-| Metric | base64 | base91 | utf8 |
-|---|---:|---:|---:|
-| Decode runtime bytes | 254 | 581 | 2807 |
-
-Minified `export default` module size:
+Each cell is the size in bytes, and the percentage is the growth over the deflated data. Small payloads show larger percentages because the fixed `export default "";` wrapper is a bigger share of the file.
 
 | Payload | Format | default charset | utf8 charset | gzip -9 | brotli 11 |
 |---|---|---:|---:|---:|---:|
 | 1 KiB (1027 B) | base64 | 1403 (36.6%) | 1403 (36.6%) | 1120 (9.1%) | 1096 (6.7%) |
 | 1 KiB (1027 B) | base91 | 1294 (26.0%) | 1294 (26.0%) | 1106 (7.7%) | 1087 (5.8%) |
-| 1 KiB (1027 B) | utf8 | 1887 (83.7%) | 1239 (20.6%) | 1242 (20.9%) | 1100 (7.1%) |
+| 1 KiB (1027 B) | dense | 1887 (83.7%) | 1239 (20.6%) | 1242 (20.9%) | 1100 (7.1%) |
 | 1 KiB (1027 B) | base122 | 1541 (50.0%) | 1280 (24.6%) | 1225 (19.3%) | 1180 (14.9%) |
 | 10 KiB (10248 B) | base64 | 13695 (33.6%) | 13695 (33.6%) | 10402 (1.5%) | 10333 (0.8%) |
 | 10 KiB (10248 B) | base91 | 12633 (23.3%) | 12633 (23.3%) | 10430 (1.8%) | 10398 (1.5%) |
-| 10 KiB (10248 B) | utf8 | 18715 (82.6%) | 12067 (17.7%) | 11420 (11.4%) | 10369 (1.2%) |
+| 10 KiB (10248 B) | dense | 18715 (82.6%) | 12067 (17.7%) | 11420 (11.4%) | 10369 (1.2%) |
 | 10 KiB (10248 B) | base122 | 14822 (44.6%) | 12513 (22.1%) | 11156 (8.9%) | 10912 (6.5%) |
 | 100 KiB (102406 B) | base64 | 136575 (33.4%) | 136575 (33.4%) | 103487 (1.1%) | 102501 (0.1%) |
 | 100 KiB (102406 B) | base91 | 125915 (23.0%) | 125915 (23.0%) | 103789 (1.4%) | 103625 (1.2%) |
-| 100 KiB (102406 B) | utf8 | 188516 (84.1%) | 120289 (17.5%) | 113768 (11.1%) | 103061 (0.6%) |
+| 100 KiB (102406 B) | dense | 188516 (84.1%) | 120289 (17.5%) | 113768 (11.1%) | 103061 (0.6%) |
 | 100 KiB (102406 B) | base122 | 146401 (43.0%) | 124917 (22.0%) | 110425 (7.8%) | 107166 (4.6%) |
 | 1 MiB (1048585 B) | base64 | 1398147 (33.3%) | 1398147 (33.3%) | 1058873 (1.0%) | 1048959 (0.0%) |
 | 1 MiB (1048585 B) | base91 | 1289007 (22.9%) | 1289007 (22.9%) | 1062130 (1.3%) | 1057643 (0.9%) |
-| 1 MiB (1048585 B) | utf8 | 1931821 (84.2%) | 1231398 (17.4%) | 1164134 (11.0%) | 1054698 (0.6%) |
+| 1 MiB (1048585 B) | dense | 1931821 (84.2%) | 1231398 (17.4%) | 1164134 (11.0%) | 1054698 (0.6%) |
 | 1 MiB (1048585 B) | base122 | 1499973 (43.0%) | 1274222 (21.5%) | 1128373 (7.6%) | 1094586 (4.4%) |
 
-Smallest total (runtime + string):
+**Smallest total.** For each payload, the format with the smallest decoder plus string, both minified. The uncompressed column adds the minified decoder to the `utf8 charset` string. The gzip column adds the gzipped decoder to the gzipped string. base122 is excluded because it has no decoder here.
 
 | Payload | Uncompressed | gzip -9 |
 |---|---|---|
-| 1 KiB | base64 (1657 B) | base64 (1374 B) |
-| 10 KiB | base91 (13214 B) | base64 (10656 B) |
-| 100 KiB | utf8 (123096 B) | base64 (103741 B) |
-| 1 MiB | utf8 (1234205 B) | base64 (1059127 B) |
+| 1 KiB | base64 (1658 B) | base64 (1326 B) |
+| 10 KiB | base91 (13215 B) | base64 (10608 B) |
+| 100 KiB | dense (123050 B) | base64 (103693 B) |
+| 1 MiB | dense (1234159 B) | base64 (1059079 B) |
 
-Decode time (1 MiB, median of 3):
+**Decode time.** Measured on the 1 MiB payload with the shipped decoders (`dist/index.js`, `dist/base64.js`, `dist/dense.js`), in Node, as the median of 3 runs. The Result column is PASS when the time is under 1000 ms. Times vary from run to run.
 
-| Format | Median ms |
-|---|---:|
-| base64 | 4.7 |
-| base91 | 9.5 |
-| utf8 | 190.3 |
-| base122 | 15.3 |
+| Format | Median ms | Result |
+|---|---:|---|
+| base64 | 52.0 | PASS |
+| base91 | 13.7 | PASS |
+| dense | 181.3 | PASS |
 
 ## CLI
 
+Run it with `npx utfpack`, or as `utfpack` after `npm install`.
+
 ```sh
-utfpack encode <input> [-o <output>] [--format base91|base64|utf8] [--level 1-9] [--module]
-utfpack decode <input> [-o <output>] [--format base91|base64|utf8]
+utfpack encode <input> [-o <output>] [--format base91|base64|dense] [--level 1-9] [--module]
+utfpack decode <input> [-o <output>] [--format base91|base64|dense]
 utfpack stats  <input>
 ```
 
-- `encode` deflates the input file and writes the string to stdout, or to the file given with `-o`.
+`<input>` is a file path, or `-` to read stdin.
+
+- `encode` deflates the input and writes the string to stdout, or to the file given with `-o`.
 - `--format` selects the format (default `base91`).
 - `--level` sets the deflate level, 1 to 9 (default 9).
 - `--module` writes `export default "…";` followed by a newline, a JavaScript module whose default export is the string.
-- `decode` writes the original bytes. It ignores a trailing newline and accepts `--module` output. Pass the same `--format` that was used to encode.
-- `stats` prints, for base64, base91, utf8 and base122, the UTF-8 byte count of the string, its growth over the deflated bytes, and its size under gzip -9 and brotli 11.
+- `decode` checks a string by writing the original bytes. It ignores a trailing newline and accepts `--module` output. Pass the same `--format` that was used to encode.
+- `stats` deflates the input at level 9 and prints, for base64, base91, dense and base122, the UTF-8 byte count of the string, its growth over the deflated data, and its size under gzip -9 and brotli 11. Use it to choose a format.
 
 ## Embedding notes
 
-- base91 strings go in double quotes only. The alphabet includes `'`.
-- utf8 strings need a bundler that keeps non-ASCII characters (esbuild `charset: 'utf8'`, terser `ascii_only: false`). Otherwise every character becomes a `\u` escape.
-- The data is neither encrypted nor checksummed.
-- Decode functions reject invalid characters: base91 with `TypeError`, base64 with the `InvalidCharacterError` `DOMException` from `atob`, utf8 with `UtfpackError`.
-- Inflate errors come from `DecompressionStream`.
+- **Quoting.** A base91 string goes in double quotes. Its alphabet contains `'`, but no `"`, `\`, `<` or backtick, so inside double quotes it is safe in JSON and in an inline `<script>`. The base91 alphabet includes the space, so quote the whole string. `--module` and `encodeJSON` output need no hand quoting.
+- **Dense needs two things.**
+  - A bundler that keeps non-ASCII characters (esbuild `charset: 'utf8'`, terser `ascii_only: false`). Otherwise every character becomes a `\u` escape and the string grows by more than 80%.
+  - The `.js` file served as UTF-8: `Content-Type: text/javascript; charset=utf-8`, or `<script charset="utf-8">`.
+- **Dense files are generated.** Dense strings contain combining marks, spaces and bidi or format characters. Editors and Unicode-normalizing tools may change or flag them, so do not edit the file.
+- **Errors.** Async decoders reject and never throw synchronously. Sync decoders throw. Invalid characters give `TypeError` (base91), a `DOMException` named `InvalidCharacterError` from `atob` (base64) or `UtfpackError` (dense, exported from `utfpack/dense`). Inflate failures come from `DecompressionStream` (async) or fflate (sync).
+- **No protection.** There is no encryption and no checksum. Corrupted data is detected only if inflate fails.
 
 ## License
 

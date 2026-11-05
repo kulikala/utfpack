@@ -140,7 +140,11 @@ describe('CLI', () => {
         expect(result.status).toBe(0);
         expect(result.stderr.toString()).toBe('');
         const output = result.stdout.toString();
+        expect(output).toContain('input: 8192 bytes');
+        expect(output).toContain('deflated (level 9): ');
         expect(output).toContain('string bytes (UTF-8)');
+        expect(output).toContain('vs input');
+        expect(output).toContain('vs deflated');
         expect(output).toContain('base64');
         expect(output).toContain('base91');
         expect(output).toContain('dense');

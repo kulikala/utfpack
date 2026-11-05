@@ -155,6 +155,27 @@ function measurePayload(payload: Payload): FormatResult[] {
   });
 }
 
+interface JsonBaseline {
+  text: number;
+  minified: number;
+  gzip: number;
+  brotli: number;
+}
+
+function measureJsonBaseline(payload: Payload): JsonBaseline {
+  const source = `export default ${payload.json};`;
+  const minified = transform(source);
+  const buffer = Buffer.from(minified.code, 'utf8');
+  return {
+    text: Buffer.byteLength(payload.json, 'utf8'),
+    minified: minified.bytes,
+    gzip: gzipSync(buffer, { level: 9 }).length,
+    brotli: brotliCompressSync(buffer, {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+    }).length,
+  };
+}
+
 interface RuntimeSize {
   raw: number;
   gzip: number;
@@ -274,8 +295,18 @@ async function main(): Promise<void> {
 
   const measured = payloads.map((payload) => ({
     payload,
+    baseline: measureJsonBaseline(payload),
     rows: measurePayload(payload),
   }));
+
+  console.log('## JSON as-is baseline');
+  console.log();
+  for (const { payload, baseline } of measured) {
+    console.log(
+      `${payload.label}: JSON text: ${baseline.text} bytes; minified: ${baseline.minified} bytes; gzip -9: ${baseline.gzip} bytes; brotli 11: ${baseline.brotli} bytes`,
+    );
+  }
+  console.log();
 
   console.log('## Minified `export default` module size');
   console.log();
@@ -300,13 +331,13 @@ async function main(): Promise<void> {
 
   console.log('## Smallest total (runtime + string)');
   console.log();
-  console.log('| Payload | Uncompressed | gzip -9 |');
-  console.log('|---|---|---|');
-  for (const { payload, rows } of measured) {
+  console.log('| Payload | JSON as-is (min / gzip) | Uncompressed | gzip -9 |');
+  console.log('|---|---:|---|---|');
+  for (const { payload, baseline, rows } of measured) {
     const raw = smallestTotal(rows, runtime, false);
     const zipped = smallestTotal(rows, runtime, true);
     console.log(
-      `| ${payload.label} | ${raw.format} (${raw.total} B) | ${zipped.format} (${zipped.total} B) |`,
+      `| ${payload.label} | ${baseline.minified} B / ${baseline.gzip} B | ${raw.format} (${raw.total} B) | ${zipped.format} (${zipped.total} B) |`,
     );
   }
   console.log();
@@ -316,8 +347,8 @@ async function main(): Promise<void> {
   const big = measured[measured.length - 1];
   console.log(`## Decode time (${big.payload.label}, median of 3)`);
   console.log();
-  console.log('| Format | Median ms | Result |');
-  console.log('|---|---:|---|');
+  console.log('| Format | Median ms |');
+  console.log('|---|---:|');
   let failed = false;
   for (const row of big.rows) {
     if (!RUNTIME_FORMATS.includes(row.format as RuntimeFormat)) continue;
@@ -327,9 +358,13 @@ async function main(): Promise<void> {
       row.text,
       decoders,
     );
-    const pass = ms <= MAX_DECODE_MS;
-    if (!pass) failed = true;
-    console.log(`| ${row.format} | ${ms.toFixed(1)} | ${pass ? 'PASS' : 'FAIL'} |`);
+    if (ms > MAX_DECODE_MS) {
+      failed = true;
+      console.error(
+        `${row.format} decode ${ms.toFixed(1)} ms exceeds ${MAX_DECODE_MS} ms`,
+      );
+    }
+    console.log(`| ${row.format} | ${ms.toFixed(1)} |`);
   }
   console.log();
 

@@ -69,6 +69,18 @@ const entries: Entry[] = [
     source: "import { decodeSync } from 'utfpack/sync'; export { decodeSync };",
     budget: 4608,
   },
+  {
+    label: '(f) decode, decodeText, decodeJSON',
+    source:
+      "import { decode, decodeText, decodeJSON } from 'utfpack'; export { decode, decodeText, decodeJSON };",
+    budget: 700,
+  },
+  {
+    label: '(g) decode, decodeText, decodeJSON (dense)',
+    source:
+      "import { decode, decodeText, decodeJSON } from 'utfpack/dense'; export { decode, decodeText, decodeJSON };",
+    budget: 3200,
+  },
 ];
 
 interface Check {
