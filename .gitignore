@@ -3,3 +3,4 @@ dist/
 plan/
 .cmp/
 __pycache__/
+datasets/

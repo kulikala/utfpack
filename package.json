@@ -45,7 +45,8 @@
     "test": "npm run build && vitest run",
     "bench": "npm run build && node scripts/bench.ts",
     "size": "npm run build && node scripts/size.ts",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "compare:datasets": "npm run build && node scripts/dataset-compare.mjs"
   },
   "keywords": [
     "binary",
