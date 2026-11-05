@@ -1,0 +1,58 @@
+{
+  "name": "utfpack",
+  "version": "0.1.0",
+  "description": "Pack binary data into compact Unicode strings (enumerative coding over safe Unicode alphabets), with built-in deflate.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./native": {
+      "types": "./dist/native.d.ts",
+      "default": "./dist/native.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "utfpack": "bin/utfpack.js"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && vitest run",
+    "bench": "npm run build && node scripts/bench.ts",
+    "size": "npm run build && node scripts/size.ts"
+  },
+  "keywords": [
+    "binary",
+    "encoding",
+    "unicode",
+    "base64",
+    "base122",
+    "base32768",
+    "deflate",
+    "compression"
+  ],
+  "dependencies": {
+    "fflate": "^0.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "esbuild": "^0.28.2",
+    "fast-check": "^4.10.2",
+    "playwright-core": "^1.64.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}
