@@ -3,9 +3,13 @@
 utfpack combines several data files (text or binary) into one JavaScript module. The module embeds the files as a single compact string. In the browser, `import files from './data.js'` yields a Promise of the files: text files as strings, other files as `Uint8Array`.
 
 ```js
-import files from './data.js';
+import files from './data.js'; // made with: npx utfpack pack data --base data -o data.js
 const { 'a.json': a, 'b.txt': b } = await files;
 ```
+
+The gain is largest when the JS file is delivered without HTTP compression. In the six measured sets of files (see Results), the packed module is 20% to 76% smaller than a module that embeds the same texts directly, when the bundler keeps UTF-8; with esbuild's default settings, which escape non-ASCII text, the reduction reaches 85%. When the file is served with gzip, packing was smaller on every measured set from 27.6 KB of text up and larger on the 4.8 KB set; sizes in between were not measured. With brotli, packing is within about 1% on the three sets of large files and larger on the small sets and on the set of 141 small files. Serving the files separately and fetching them over a compressed connection is an alternative that this README does not measure.
+
+Terms used below: a **bundle** is the set of files packed together; **as-is** means embedding the texts directly in a JS module without packing; the **codec** is the compression (deflate or LZMA); the **format** is the text encoding of the compressed bytes (base91, base64 or dense); an **entry point** is the package module that decodes one codec and format, such as `utfpack/lzma`.
 
 ## Install
 
@@ -13,27 +17,48 @@ const { 'a.json': a, 'b.txt': b } = await files;
 npm install utfpack
 ```
 
-Node 22 or later builds the module. The generated module runs in browsers with ES modules; the deflate entries also need `DecompressionStream` with `deflate-raw` (Chrome 103, Firefox 113, Safari 16.4 or later).
+Install it as a regular dependency: the generated module imports its decoder from this package at build or run time. Node 22 or later builds the module. The generated module needs ES modules, and a bundler or an import map to resolve `utfpack` (see Quick start). The deflate entry points also need `DecompressionStream` with `deflate-raw` (Chrome 103, Firefox 113, Safari 16.4 or later).
 
 ## Quick start
 
 ```sh
-npx utfpack pack data/ -o data.js
+npx utfpack pack data --base data -o data.js
 ```
 
 `pack` reads every file under `data/` and stores each name relative to the parent of `data/` (the file `data/a.json` is stored as `data/a.json`; add `--base data` to store `a.json`). It writes `data.js` and prints the chosen codec and encoding with two sizes on stderr. For the eight dataset files of bundle A (see Results):
 
 ```
-codec=lzma format=base91 entry=utfpack/lzma output=1103697 as-is=3629453
+codec=lzma format=base91 entry=utfpack/lzma output=1104298 as-is=3629493
 ```
 
-`output` is the size of `data.js`. `as-is` is the size of the same files embedded unpacked in one minified JS module (`n/a` if a file is not valid UTF-8).
+`output` is the size of `data.js` itself. A bundler replaces its import line with the minified decoder, so the bundled module in Results is larger by the decoder size minus a few hundred bytes (bundle A: 1,104,298 B for `data.js`, 1,107,224 B bundled with the 3,572 B LZMA decoder). `as-is` is the size of the same files embedded unpacked in one minified JS module (`n/a` if a file is not valid UTF-8); it can differ from Results by a few bytes because of minifier settings.
 
-`data.js` imports its decoder from the package (`import{unpack}from"utfpack/lzma"`), so load it through a bundler (esbuild, Rollup, Vite, webpack) or an import map that resolves `utfpack`.
+`data.js` imports its decoder from the package (`import{unpack}from"utfpack/lzma"`), so load it through a bundler (esbuild, Rollup, Vite, webpack) or an import map. Without a bundler, serve `node_modules/utfpack/dist/` and map the entry that `data.js` imports:
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "utfpack": "/node_modules/utfpack/dist/index.js",
+      "utfpack/base64": "/node_modules/utfpack/dist/base64.js",
+      "utfpack/dense": "/node_modules/utfpack/dist/dense.js",
+      "utfpack/lzma": "/node_modules/utfpack/dist/lzma-entry.js",
+      "utfpack/lzma-base64": "/node_modules/utfpack/dist/lzma-base64.js",
+      "utfpack/lzma-dense": "/node_modules/utfpack/dist/lzma-dense.js"
+    }
+  }
+</script>
+<script type="module">
+  import files from './data.js';
+  console.log(Object.keys(await files));
+</script>
+```
+
+The file for `utfpack/lzma` is `lzma-entry.js` (the package's `exports` map defines each entry's file). Without a bundler nothing is minified, so the decoder is loaded as several small files.
 
 ```sh
-npx utfpack pack data/ -o data.js --served gzip   # data.js is served with gzip: compare gzip sizes
-npx utfpack pack data/ -o data.js --utf8          # data.js is served as UTF-8: allow the densest encoding
+npx utfpack pack data --base data -o data.js --served gzip   # data.js is served with gzip: compare gzip sizes
+npx utfpack pack data --base data -o data.js --utf8          # allow dense: only if the bundler keeps non-ASCII (esbuild --charset=utf8) and data.js is served as UTF-8
 ```
 
 Without ES modules, bundle the application into one classic script. The module exports a Promise, so no top-level `await` is needed:
@@ -41,7 +66,7 @@ Without ES modules, bundle the application into one classic script. The module e
 ```js
 // app.js
 import files from './data.js';
-files.then((f) => { document.body.textContent = f['data/b.txt']; });
+files.then((f) => { document.body.textContent = f['b.txt']; });
 ```
 
 ```sh
@@ -63,23 +88,23 @@ In the browser, `unpack` decodes the string, decompresses the bytes and splits t
 
 The container holds a varint file count, then per file a varint name length, the UTF-8 name and a varint `length * 2 + text flag`, followed by all file data concatenated. A file whose bytes are valid UTF-8 has the text flag set and comes back as a string.
 
-Solid compression matters most with many small files. For bundle F (141 small files, see Results), per-file ZIP compression totals 147,565 B and solid deflate 88,896 B.
+Solid compression matters most with many small files. For bundle F (141 small files, see Results), the JS module is 181,918 B with per-file ZIP compression (`zip -9` + base91) and 105,636 B with solid deflate (`pack deflate` + base91). Both are module sizes: the encoded string plus its decoder.
 
 Six entry points combine a codec with an encoding. The sizes are decoder bytes measured by `npm run size` (esbuild, minified, then gzip -9 and brotli 11):
 
 | Entry | Codec | Encoding | Decoder min | gzip | brotli |
 |---|---|---|---:|---:|---:|
-| `utfpack` | deflate | base91 | 1,009 | 607 | 555 |
-| `utfpack/base64` | deflate | base64 | 682 | 428 | 374 |
-| `utfpack/dense` | deflate | dense | 3,154 | 1,546 | 1,416 |
-| `utfpack/lzma` | LZMA | base91 | 3,428 | 1,745 | 1,620 |
-| `utfpack/lzma-base64` | LZMA | base64 | 3,101 | 1,583 | 1,476 |
-| `utfpack/lzma-dense` | LZMA | dense | 5,610 | 2,671 | 2,474 |
+| `utfpack` | deflate | base91 | 1,097 | 676 | 616 |
+| `utfpack/base64` | deflate | base64 | 793 | 501 | 439 |
+| `utfpack/dense` | deflate | dense | 2,934 | 1,494 | 1,368 |
+| `utfpack/lzma` | LZMA | base91 | 3,572 | 1,855 | 1,725 |
+| `utfpack/lzma-base64` | LZMA | base64 | 3,268 | 1,702 | 1,573 |
+| `utfpack/lzma-dense` | LZMA | dense | 5,407 | 2,649 | 2,444 |
 
 Codecs:
 
 - deflate: compressed with zopfli in Node. The browser inflates with the built-in `DecompressionStream`, so no inflate code ships; the decoder only decodes the string and splits the container.
-- LZMA: a better ratio on larger inputs. An LZMA decoder of about 2.6 KB ships.
+- LZMA: a better ratio on larger inputs. An LZMA decoder of about 2.5 KB ships.
 
 Encodings:
 
@@ -108,50 +133,59 @@ Module size in bytes when served without compression: as-is against `pack` with 
 
 | Bundle | as-is (utf8 charset) | as-is (default charset) | utfpack auto | Codec + encoding | Reduction (utf8 / default) |
 |---|---:|---:|---:|---|---:|
-| A | 3,629,470 | 4,190,391 | 1,107,080 | LZMA + base91 | -69.5% / -73.6% |
-| B | 1,135,570 | 1,696,491 | 323,064 | LZMA + base91 | -71.6% / -81.0% |
-| C | 564,964 | 1,124,656 | 168,374 | LZMA + base91 | -70.2% / -85.0% |
-| D | 28,142 | 31,834 | 13,699 | deflate + base91 | -51.3% / -57.0% |
-| E | 4,926 | 8,538 | 3,843 | deflate + base64 | -22.0% / -55.0% |
-| F | 341,914 | 342,707 | 81,376 | LZMA + base91 | -76.2% / -76.3% |
+| A | 3,629,470 | 4,190,391 | 1,107,224 | LZMA + base91 | -69.5% / -73.6% |
+| B | 1,135,570 | 1,696,491 | 323,208 | LZMA + base91 | -71.5% / -80.9% |
+| C | 564,964 | 1,124,656 | 168,518 | LZMA + base91 | -70.2% / -85.0% |
+| D | 28,142 | 31,834 | 13,787 | deflate + base91 | -51.0% / -56.7% |
+| E | 4,926 | 8,538 | 3,954 | deflate + base64 | -19.7% / -53.7% |
+| F | 341,914 | 342,707 | 81,520 | LZMA + base91 | -76.2% / -76.2% |
 
-When the module is served compressed, the baseline shrinks too. Bytes on the wire, as-is against the smallest packed module (the smallest of the pack variants measured; gzip -9 and brotli 11):
+When the module is served compressed, the baseline shrinks too. Bytes on the wire, as-is against the smallest packed module (the smallest of the six fixed codec and format combinations after gzip -9 and brotli 11; the smallest was base64 in every bundle, so `pack --served gzip` or `--served brotli` without `--utf8` produces these modules):
 
 | Bundle | as-is gzip | best packed gzip | as-is brotli | best packed brotli |
 |---|---:|---:|---:|---:|
-| A | 1,077,583 | 908,390 (-15.7%) | 910,525 | 901,335 (-1.0%) |
-| B | 322,569 | 264,512 (-18.0%) | 259,621 | 262,136 (+1.0%) |
-| C | 172,991 | 137,442 (-20.5%) | 136,454 | 136,016 (-0.3%) |
-| D | 11,188 | 10,975 (-1.9%) | 9,322 | 10,722 (+15.0%) |
-| E | 2,656 | 2,929 (+10.3%) | 2,168 | 2,772 (+27.9%) |
-| F | 88,903 | 66,026 (-25.7%) | 59,738 | 64,913 (+8.7%) |
+| A | 1,077,583 | 908,526 (-15.7%) | 910,525 | 899,130 (-1.3%) |
+| B | 322,569 | 264,642 (-18.0%) | 259,621 | 261,580 (+0.8%) |
+| C | 172,991 | 137,574 (-20.5%) | 136,454 | 135,762 (-0.5%) |
+| D | 11,188 | 11,067 (-1.1%) | 9,322 | 10,782 (+15.7%) |
+| E | 2,656 | 3,013 (+13.4%) | 2,168 | 2,832 (+30.6%) |
+| F | 88,903 | 66,157 (-25.6%) | 59,738 | 65,009 (+8.8%) |
 
-Under gzip, packing is smaller from about 27 KB of text up. Under brotli, as-is and packed are within about 1% on the larger text bundles A to C; as-is wins on the small bundles D and E and on the many-small-files bundle F. For tiny bundles as-is wins under any compression.
+Under gzip, packing is smaller on every bundle from D (27,620 B of text, -1.1%) up; as-is is smaller on the tiny bundle E. Under brotli, packing is smaller on A (-1.3%) and C (-0.5%) and as-is is smaller on B (packed +0.8%), on the small bundles D and E and on the many-small-files bundle F. For the tiny bundle E, as-is wins under both gzip and brotli; uncompressed, packing is still smaller.
 
 Expand time in Chrome 156 (milliseconds until the files are available), as-is against `pack` auto:
 
 | Bundle | as-is | utfpack auto |
 |---|---:|---:|
-| A | 14 | 152 |
-| B | 5 | 43 |
-| C | 3 | 24 |
-| D | 1 | 2 |
+| A | 14 | 162 |
+| B | 5 | 45 |
+| C | 2 | 26 |
+| D | 0 | 1 |
 | E | 0 | 1 |
-| F | 2 | 15 |
+| F | 2 | 16 |
 
-Every module was verified in Node and in headless Chrome: in Chrome, 54 modules decoded to the original files with 0 mismatches.
+Every module was verified in Node and in headless Chrome: in Chrome, 54 modules (6 bundles × 9 modules: as-is, the ZIP reference, the six fixed combinations and auto) decoded to the original files with 0 mismatches.
 
-To reproduce, run `scripts/make-datasets.sh`, `node scripts/archive-compare.mjs` and `node scripts/archive-browser-check.mjs` in a checkout. The scripts are in the source tree and are not part of the npm package.
+To reproduce, run `scripts/make-datasets.sh` once, then `npm run compare` in a checkout. `make-datasets.sh` builds the dataset and is macOS-specific (it uses `man bash` and `/usr/share/dict/web2`). `npm run compare` builds the package, runs `scripts/archive-compare.mjs` and `scripts/archive-browser-check.mjs`, and writes `datasets/archive-compare.md` and `datasets/archive-browser.md`. The scripts are in the source tree and are not part of the npm package.
 
 ## Choosing options
 
-Use utfpack when the file that carries the data is delivered without HTTP compression: a page opened from disk, a single-file build, a file sent as an attachment, a host without gzip or brotli, or a limit on the raw file size. Under gzip, utfpack still helps for bundles above about 27 KB of text. Under brotli, as-is is as small or smaller in most measured cases.
+Use utfpack when the file that carries the data is delivered without HTTP compression: a page opened from disk, a single-file build, a file sent as an attachment, a host without gzip or brotli, or a limit on the raw file size. Under gzip, utfpack helped on every measured bundle from D (27.6 KB of text) up and not on E (4.8 KB); sizes in between were not measured. Under brotli, as-is is smaller on four of the six measured bundles and packing is smaller by at most 1.3% on the other two.
 
 With no options, `pack` assumes the file is served uncompressed. It compares every codec and encoding (dense only with `--utf8`) and picks the smallest string plus decoder.
 
 - `--served gzip` or `--served brotli`: the file is served compressed. `pack` compares the compressed size of each candidate string plus the compressed size of its decoder.
 - `--utf8`: the bundler keeps non-ASCII characters and the file is served as UTF-8. Dense becomes a candidate.
-- `--codec deflate` or `--codec lzma`: fix the codec, for example `lzma` to get synchronous decoding with `unpackSync`, or `deflate` to avoid the LZMA decoder.
+- `--codec deflate` or `--codec lzma`: fix the codec, for example `deflate` to avoid the LZMA decoder, or `lzma` for synchronous decoding. The generated module always returns a Promise; for synchronous access, write the string with `--string` and call `unpackSync` yourself:
+
+  ```sh
+  npx utfpack pack data --base data --codec lzma --format base91 --string -o data.txt
+  ```
+
+  ```js
+  import { unpackSync } from 'utfpack/lzma';
+  const files = unpackSync("…contents of data.txt…");
+  ```
 - `--format base91`, `base64` or `dense`: fix the encoding. An explicit `dense` is used even without `--utf8`.
 
 ## CLI
@@ -179,13 +213,14 @@ utfpack stats <paths…> [--base <dir>]
 ## Node API
 
 ```js
+import { writeFile } from 'node:fs/promises';
 import { pack } from 'utfpack/pack';
 
 const result = await pack(
-  { 'a.json': '{"x":1}', 'img.bin': new Uint8Array([1, 2, 3]) },
+  { 'a.json': '{"x":1}', 'img.bin': new Uint8Array([0xff, 0x00, 0x80]) }, // not valid UTF-8, so it comes back as Uint8Array
   { served: 'gzip' },
 );
-await fs.promises.writeFile('data.js', result.module);
+await writeFile('data.js', result.module);
 ```
 
 ```ts
@@ -223,8 +258,11 @@ The three LZMA entries (`utfpack/lzma`, `utfpack/lzma-base64`, `utfpack/lzma-den
 
 - base91 strings contain no `"`, so they are written inside double quotes. Keep them in double quotes when you embed a string yourself.
 - dense strings contain non-ASCII characters. They need a bundler setting that keeps them (esbuild `charset: 'utf8'`) and a file served as UTF-8. With esbuild's default charset they are escaped and become larger than base91.
-- Errors: `unpack` returns a rejected Promise for invalid input (an invalid character or a corrupt container); `unpackSync` throws.
-- utfpack provides no encryption and no checksum. Damaged data is detected only when decoding fails.
+- Errors reject the Promise: `unpack` returns a rejected Promise for invalid input (an invalid character or a corrupt container); `unpackSync` throws.
+- utfpack provides no encryption and no checksum. A damaged string can unpack to different content without an error.
+- Text files keep a leading BOM: a file that starts with U+FEFF comes back with it.
+- Names must be well-formed Unicode and unique.
+- The dense alphabet includes characters that editors, Unicode normalization or bidi warnings can change or flag: no-break and other spaces, format and bidi control characters, and combining marks. Treat a dense module as generated and do not edit it.
 - The module embeds its entry name, so the matching decoder is imported automatically.
 - A file is returned as a string whenever its bytes are valid UTF-8, including a `Uint8Array` passed to `pack`.
 
