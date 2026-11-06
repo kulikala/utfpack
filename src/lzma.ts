@@ -143,7 +143,13 @@ export function lzmaDecode(src: Uint8Array): Uint8Array<ArrayBuffer> {
   let out: Uint8Array<ArrayBuffer>;
   let dynamic = false;
   if (known) {
-    out = new Uint8Array(total);
+    // LZMA can exceed a 1000:1 ratio on repetitive data, so the declared size is
+    // not capped; an impossible size fails here as corrupt data.
+    try {
+      out = new Uint8Array(total);
+    } catch {
+      bad();
+    }
   } else {
     out = new Uint8Array(1 << 16);
     dynamic = true;

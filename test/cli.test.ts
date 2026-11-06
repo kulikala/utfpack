@@ -6,15 +6,19 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, test } from 'vitest';
 import { pack } from '../src/pack.ts';
 import type { RealCodec, RealFormat } from '../src/pack.ts';
 
-const root = mkdtempSync(join(process.cwd(), 'tmp-cli-'));
+const root = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
+mkdirSync(join(root, 'node_modules'), { recursive: true });
+symlinkSync(process.cwd(), join(root, 'node_modules', 'utfpack'), 'dir');
 const source = join(root, 'source');
 const bin = join(process.cwd(), 'bin/utfpack.js');
 
@@ -242,4 +246,84 @@ describe('CLI pack and unpack', () => {
       expect(result.stderr).toMatch(/^utfpack: /);
     },
   );
+
+  test(
+    'duplicate names from repeated inputs fail',
+    { timeout: 120_000 },
+    () => {
+      const file = join(source, 'a.txt');
+      const out = join(root, 'dup.js');
+      let result = run(['pack', file, file, '-o', out]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('utfpack: duplicate name: a.txt');
+
+      result = run(['pack', source, file, '--base', source, '-o', out]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('utfpack: duplicate name: a.txt');
+    },
+  );
+
+  test(
+    'unpack rejects unsafe names before writing anything',
+    { timeout: 120_000 },
+    async () => {
+      const cases: Record<string, string>[] = [
+        { '': 'x' },
+        { '.': 'x' },
+        { '..': 'x' },
+        { 'a/../b': 'x' },
+        { '/abs.txt': 'x' },
+        { 'dir/': 'x' },
+        { 'nul\u0000name': 'x' },
+        { 'back\\slash': 'x' },
+        { 'C:/x': 'x' },
+        { 'a//b': 'x' },
+        { a: 'x', 'a/b': 'y' },
+        { 'ok.txt': 'ok', '../evil.txt': 'evil' },
+      ];
+      for (let i = 0; i < cases.length; i++) {
+        const result = await pack(cases[i]!, {
+          codec: 'lzma',
+          format: 'base91',
+        });
+        const modulePath = join(root, `unsafe-${i}.mjs`);
+        const outDir = join(root, `unsafe-out-${i}`);
+        writeFileSync(modulePath, result.module);
+        const unpacked = run(['unpack', modulePath, '-d', outDir]);
+        expect(unpacked.status, JSON.stringify(Object.keys(cases[i]!))).toBe(1);
+        expect(unpacked.stderr).toMatch(/^utfpack: /);
+        expect(existsSync(outDir)).toBe(false);
+      }
+    },
+  );
+
+  test(
+    'the output file is excluded from the input',
+    { timeout: 120_000 },
+    () => {
+      const dir = join(root, 'self');
+      const outDir = join(root, 'self-out');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'a.txt'), 'hello\n');
+      writeFileSync(join(dir, 'bundle.js'), 'stale\n');
+      const packed = run([
+        'pack',
+        dir,
+        '--base',
+        dir,
+        '-o',
+        join(dir, 'bundle.js'),
+      ]);
+      expect(packed.status, packed.stderr).toBe(0);
+      const unpacked = run([
+        'unpack',
+        join(dir, 'bundle.js'),
+        '-d',
+        outDir,
+      ]);
+      expect(unpacked.status, unpacked.stderr).toBe(0);
+      expect(walk(outDir)).toEqual(['a.txt']);
+    },
+  );
+
 });

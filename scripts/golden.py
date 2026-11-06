@@ -2,7 +2,7 @@
 """Generate test/golden.json with an independent Python implementation.
 
 Covers the base91 format (D-1) and the dense enumerative format (D-3) without
-deflate.  Run with: python3 -I scripts/golden.py
+deflate and without a frame.  Run with: python3 -I scripts/golden.py
 """
 
 import json
@@ -235,10 +235,6 @@ class Engine:
         return bytes(out)
 
 
-def build_header(deflated, pad, version=0):
-    return (version << 4) | ((1 if deflated else 0) << 2) | (pad & 0x03)
-
-
 def build_dense_profile():
     return Profile(
         "dense",
@@ -269,6 +265,7 @@ def main():
     engine = Engine(profile)
     K = engine.K
     lengths = [0, 1, 2, 13, 14, 100, K + 1]
+    dense_lengths = [1, 2, 13, 14, 100, K, K + 1]
 
     rng = random.Random(SEED)
     result = {"base91": [], "dense": []}
@@ -279,17 +276,13 @@ def main():
             {"hex": data.hex(), "text": base91_encode(data)}
         )
 
-        n = len(data) + 1
-        pad = engine.pad_for(n)
-        header = build_header(False, pad)
-        framed = bytes([header]) + data
-        text, used_pad, chunks = engine.encode(framed)
-        if used_pad != pad:
-            raise SystemExit(
-                "error: dense pad mismatch (%d != %d)" % (used_pad, pad)
-            )
+    for length in dense_lengths:
+        data = bytes(rng.randrange(256) for _ in range(length))
+        text, used_pad, chunks = engine.encode(data)
+        if used_pad != 0 or engine.pad_for(len(data)) != 0:
+            raise SystemExit("error: dense pad is not zero")
         engine.verify(chunks)
-        if engine.decode(text, pad) != framed:
+        if engine.decode(text, 0) != data:
             raise SystemExit("error: dense roundtrip failed")
         result["dense"].append({"hex": data.hex(), "text": text})
 
@@ -299,7 +292,7 @@ def main():
         f.write("\n")
 
     print("alphabet: %d chars" % len(ALPHABET))
-    print("dense: K=%d, lengths=%s" % (K, lengths))
+    print("dense: K=%d, lengths=%s" % (K, dense_lengths))
     print("wrote %s" % OUT.relative_to(ROOT))
     return 0
 

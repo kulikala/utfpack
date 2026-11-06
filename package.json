@@ -1,7 +1,7 @@
 {
   "name": "utfpack",
   "version": "0.1.0",
-  "description": "Pack binary data into compact Unicode strings (enumerative coding over safe Unicode alphabets), with built-in deflate.",
+  "description": "Pack several files into one compressed, JavaScript-safe string and unpack them in the browser.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -54,7 +54,7 @@
     "bench": "npm run build && node scripts/archive-compare.mjs",
     "size": "npm run build && node scripts/size.ts",
     "prepack": "npm run build",
-    "compare:datasets": "npm run build && node scripts/dataset-compare.mjs && node scripts/dataset-browser-check.mjs"
+    "compare": "npm run build && node scripts/archive-compare.mjs && node scripts/archive-browser-check.mjs"
   },
   "keywords": [
     "binary",
@@ -66,7 +66,6 @@
   ],
   "dependencies": {
     "@gfx/zopfli": "^1.0.15",
-    "fflate": "^0.8.3",
     "lzma": "^2.3.2"
   },
   "devDependencies": {

@@ -10,13 +10,25 @@ function isText(data: Uint8Array): boolean {
   }
 }
 
-function putVarint(out: number[], value: number): void {
+function varintSize(value: number): number {
   let v = value;
+  let size = 1;
   while (v >= 0x80) {
-    out.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+    size++;
+  }
+  return size;
+}
+
+function writeVarint(out: Uint8Array, offset: number, value: number): number {
+  let v = value;
+  let p = offset;
+  while (v >= 0x80) {
+    out[p++] = (v & 0x7f) | 0x80;
     v = Math.floor(v / 128);
   }
-  out.push(v);
+  out[p++] = v;
+  return p;
 }
 
 export function packContainer(
@@ -27,23 +39,32 @@ export function packContainer(
   const text = entries.map((entry) => isText(entry.data));
   const seen = new Set<string>();
 
-  const out: number[] = [];
-  putVarint(out, entries.length);
-
+  let total = varintSize(entries.length);
   for (let i = 0; i < entries.length; i++) {
     if (seen.has(entries[i]!.name)) {
       throw new TypeError(`utfpack: duplicate entry name: ${entries[i]!.name}`);
     }
     seen.add(entries[i]!.name);
+    total += varintSize(names[i]!.length) + names[i]!.length;
+    total += varintSize(entries[i]!.data.length * 2 + (text[i] ? 1 : 0));
+    total += entries[i]!.data.length;
+  }
+
+  const out = new Uint8Array(total);
+  let p = writeVarint(out, 0, entries.length);
+
+  for (let i = 0; i < entries.length; i++) {
     const name = names[i]!;
-    putVarint(out, name.length);
-    for (let j = 0; j < name.length; j++) out.push(name[j]!);
-    putVarint(out, entries[i]!.data.length * 2 + (text[i] ? 1 : 0));
+    p = writeVarint(out, p, name.length);
+    out.set(name, p);
+    p += name.length;
+    p = writeVarint(out, p, entries[i]!.data.length * 2 + (text[i] ? 1 : 0));
   }
 
   for (const entry of entries) {
-    for (let j = 0; j < entry.data.length; j++) out.push(entry.data[j]!);
+    out.set(entry.data, p);
+    p += entry.data.length;
   }
 
-  return Uint8Array.from(out);
+  return out;
 }

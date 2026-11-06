@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { pack } from '../src/pack.ts';
+import { DECODER_BYTES, estimate, pack } from '../src/pack.ts';
 import type { RealCodec, RealFormat } from '../src/pack.ts';
 import { unpack as deflateBase91 } from '../src/index.ts';
 import { unpack as deflateBase64 } from '../src/base64.ts';
@@ -57,6 +57,24 @@ function files(): Record<string, string | Uint8Array> {
     'empty.txt': '',
     'image.bin': new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0x81, 0x82]),
   };
+}
+
+
+function largeJapaneseText(target: number): string {
+  const rnd = mulberry32(0x51ed270b);
+  const words = [
+    '吾輩', '猫', '名前', 'まだ', '無い', 'どこ', '生まれ', '記憶',
+    'する', 'こと', 'ある', '日本', '東京', '学生', '先生', '人間',
+    '話', '見る', '思う', '言う', '今日', '明日', '世界', '時間',
+  ];
+  const parts: string[] = [];
+  let size = 0;
+  while (size < target) {
+    const word = words[Math.floor(rnd() * words.length)]!;
+    parts.push(word);
+    size += Buffer.byteLength(word, 'utf8');
+  }
+  return parts.join('');
 }
 
 function expectUnpacked(got: Unpacked, expected: Record<string, string | Uint8Array>): void {
@@ -155,4 +173,67 @@ describe('pack: automatic choice', () => {
     );
     expect(result.format).not.toBe('dense');
   });
+
+  test('large text with utf8: true chooses dense for served none', async () => {
+    const text = largeJapaneseText(240 * 1024);
+    const result = await pack(
+      { 'large.txt': text },
+      { served: 'none', utf8: true },
+    );
+    expect(result.format).toBe('dense');
+  });
+
+  test('without utf8, dense is never chosen for the same text', async () => {
+    const text = largeJapaneseText(240 * 1024);
+    const result = await pack({ 'large.txt': text }, { served: 'none' });
+    expect(result.format).not.toBe('dense');
+  });
+
+  for (const served of ['gzip', 'brotli'] as const) {
+    test(`served ${served} uses DECODER_BYTES.${served}`, async () => {
+      const files = { 'large.txt': largeJapaneseText(64 * 1024) };
+      const automatic = await pack(files, { served, utf8: true });
+      let best: { entry: string; size: number } | undefined;
+      for (const codec of codecs) {
+        for (const format of formats) {
+          const result = await pack(files, {
+            codec,
+            format,
+            served,
+            utf8: true,
+          });
+          const size = estimate(result.string, result.entry, served);
+          if (best === undefined || size < best.size) {
+            best = { entry: result.entry, size };
+          }
+        }
+      }
+      expect(DECODER_BYTES[automatic.entry]![served]).toBeGreaterThan(0);
+      expect(best).toBeDefined();
+      expect(automatic.entry).toBe(best!.entry);
+    });
+  }
+
+  test('rejects malformed options with TypeError', async () => {
+    await expect(
+      pack({ 'a.txt': 'x' }, { codec: 'zip' as never }),
+    ).rejects.toBeInstanceOf(TypeError);
+    await expect(
+      pack({ 'a.txt': 'x' }, { format: 'hex' as never }),
+    ).rejects.toBeInstanceOf(TypeError);
+    await expect(
+      pack({ 'a.txt': 'x' }, { served: 'br' as never }),
+    ).rejects.toBeInstanceOf(TypeError);
+  });
+
+  test('rejects values that are neither string nor Uint8Array', async () => {
+    await expect(
+      pack({ 'a.txt': 123 as never }),
+    ).rejects.toBeInstanceOf(TypeError);
+  });
+
+  test('rejects names that are not well formed', async () => {
+    await expect(pack({ '\uD800': 'x' })).rejects.toBeInstanceOf(TypeError);
+  });
+
 });

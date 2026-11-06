@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { encode91, decode91 } from '../src/base91.ts';
 import { encodeBytes, decodeBytes } from '../src/engine.ts';
-import { frame, unframe } from '../src/frame.ts';
 import { dense } from '../src/profiles.ts';
 
 interface GoldenCase {
@@ -40,12 +39,12 @@ describe('golden vectors', () => {
     }
   });
 
-  test('dense: enumerative format and frame', () => {
+  test('dense: enumerative format without a frame', () => {
     expect(golden.dense).toHaveLength(7);
     for (const item of golden.dense) {
       const data = fromHex(item.hex);
-      expect(encodeBytes(dense, frame(dense, data, false))).toBe(item.text);
-      expect(unframe(decodeBytes(dense, item.text)).body).toEqual(data);
+      expect(encodeBytes(dense, data)).toBe(item.text);
+      expect(decodeBytes(dense, item.text)).toEqual(data);
     }
   });
 });

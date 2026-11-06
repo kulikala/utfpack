@@ -7,6 +7,7 @@ The FORMAT_ALONE files written by Python store an unknown uncompressed size
 
 import lzma
 import random
+import string
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -17,12 +18,48 @@ def lzma1(**options):
     return [{"id": lzma.FILTER_LZMA1, "preset": 6, **options}]
 
 
+def mixed_data(rng):
+    """Mix word noise, distant repeats, and short matches at several distances."""
+    words = [
+        "".join(rng.choice(string.ascii_lowercase) for _ in range(rng.randint(3, 9)))
+        for _ in range(2048)
+    ]
+
+    def word():
+        return rng.choice(words).encode("ascii") + b" "
+
+    out = bytearray()
+    while len(out) < 100 * 1024:
+        out += word()
+
+    distances = [17, 29, 41, 57]
+    turn = 0
+    while len(out) < 200 * 1024:
+        for _ in range(rng.randint(2, 7)):
+            out += word()
+
+        if len(out) > 4096 and rng.random() < 0.25:
+            length = rng.randint(10, 17)
+            start = rng.randrange(0, len(out) - length)
+            out += out[start : start + length]
+            continue
+
+        distance = distances[turn % len(distances)]
+        turn += 1
+        length = rng.randint(10, min(17, distance))
+        for _ in range(rng.randint(1, 3)):
+            out += out[-distance : -distance + length]
+
+    return bytes(out[: 200 * 1024])
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
     japanese = "吾輩は猫である。"
     rng = random.Random(1)
     random_data = bytes(rng.getrandbits(8) for _ in range(64 * 1024))
+    mixed = mixed_data(random.Random(2))
 
     cases = [
         ("empty", b"", None),
@@ -32,6 +69,9 @@ def main():
         ("japanese-2000", (japanese * 2000).encode("utf-8"), None),
         ("lc0-lp2-pb0", (japanese * 300).encode("utf-8"), lzma1(lc=0, lp=2, pb=0)),
         ("lc4-lp0-pb4", (japanese * 300).encode("utf-8"), lzma1(lc=4, lp=0, pb=4)),
+        ("lc0-lp4-pb4", (japanese * 300).encode("utf-8"), lzma1(lc=0, lp=4, pb=4)),
+        ("lc4-lp0-pb0", (japanese * 300).encode("utf-8"), lzma1(lc=4, lp=0, pb=0)),
+        ("mixed", mixed, None),
     ]
 
     for name, data, filters in cases:

@@ -91,4 +91,25 @@ describe('lzma: corrupt input', () => {
     broken[13] = 1;
     expect(() => lzmaDecode(broken)).toThrow('utfpack: corrupt LZMA data');
   });
+
+  test('an impossible expanded size throws before allocating', () => {
+    const source = new Uint8Array(18);
+    source[0] = 0x5d;
+    source[5] = 0xff;
+    source[6] = 0xff;
+    source[7] = 0xff;
+    source[8] = 0x7f;
+    expect(() => lzmaDecode(source)).toThrow('utfpack: corrupt LZMA data');
+  });
+});
+
+describe('lzmaDecode on highly compressible data', () => {
+  test('4 MiB of zeros (ratio above 1000:1) decodes', async () => {
+    const { createRequire } = await import('node:module');
+    const LZMA = createRequire(import.meta.url)('lzma');
+    const zeros = new Uint8Array(4 << 20);
+    const compressed = Uint8Array.from(LZMA.compress(zeros, 9) as number[], (v) => v & 255);
+    expect(compressed.length * 1000).toBeLessThan(zeros.length);
+    expect(lzmaDecode(compressed)).toEqual(zeros);
+  }, 120_000);
 });

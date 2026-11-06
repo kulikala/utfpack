@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { dense } from '../src/profiles.ts';
 import type { ProfileClass } from '../src/profiles.ts';
-import { decodeBytes } from '../src/engine.ts';
-import { unframe } from '../src/frame.ts';
+import { decodeBytes, padFor, prepare } from '../src/engine.ts';
 import { UtfpackError } from '../src/errors.ts';
 import { unpack } from '../src/dense.ts';
 
@@ -80,17 +79,13 @@ describe('dense profile (I-6)', () => {
     }
   });
 
+  test('pad is zero for every remainder', () => {
+    const K = prepare(dense).K;
+    for (let n = 1; n <= K; n++) expect(padFor(dense, n)).toBe(0);
+  });
+
   test('invalid character throws UtfpackError invalid-char', () => {
     expectCode(() => decodeBytes(dense, '\u2028'), 'invalid-char');
-  });
-});
-
-describe('dense framing', () => {
-  test('unframe rejects invalid headers', () => {
-    expectCode(() => unframe(new Uint8Array(0)), 'bad-length');
-    expectCode(() => unframe(new Uint8Array([0x10])), 'bad-version');
-    expectCode(() => unframe(new Uint8Array([0x08])), 'bad-value');
-    expectCode(() => unframe(new Uint8Array([0x02])), 'bad-value');
   });
 });
 

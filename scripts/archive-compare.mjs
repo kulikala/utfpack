@@ -11,6 +11,8 @@ import { encode91 } from '../src/base91.ts';
 import { pack } from '../src/pack.ts';
 
 const root = resolve(import.meta.dirname, '..');
+const output = [];
+const log = (line = '') => output.push(line);
 const textDir = join(root, 'datasets/text');
 const manyDir = join(root, 'datasets/many');
 const work = join(root, 'datasets/archive');
@@ -227,24 +229,24 @@ writeFileSync(join(work, 'results.json'), JSON.stringify(results, null, 1));
 const fmt = (n) => n.toLocaleString('en-US');
 for (const row of results) {
   const base = row.v['as-is'];
-  console.log(`\n### ${row.bname} — ${row.files} files, ${fmt(row.text)} bytes of text\n`);
-  console.log('| JS module | decoder | utf8 charset | vs as-is | default charset | vs as-is | gzip -9 | brotli 11 |');
-  console.log('|---|---:|---:|---:|---:|---:|---:|---:|');
+  log(`\n### ${row.bname} — ${row.files} files, ${fmt(row.text)} bytes of text\n`);
+  log('| JS module | decoder | utf8 charset | vs as-is | default charset | vs as-is | gzip -9 | brotli 11 |');
+  log('|---|---:|---:|---:|---:|---:|---:|---:|');
   const best = Math.min(...Object.values(row.v).map((value) => value.utf8));
   for (const [name, value] of Object.entries(row.v)) {
     const pct = (a, b) =>
       a === b ? '—' : ((a / b - 1) * 100).toFixed(1) + '%';
     const utf8 =
       value.utf8 === best ? `**${fmt(value.utf8)}**` : fmt(value.utf8);
-    console.log(
+    log(
       `| ${name} | ${fmt(value.decoder)} | ${utf8} | ${pct(value.utf8, base.utf8)} | ${fmt(value.ascii)} | ${pct(value.ascii, base.ascii)} | ${fmt(value.gzip)} | ${fmt(value.brotli)} |`,
     );
   }
 }
 
-console.log('\n### Summary: as-is vs smallest packed module\n');
-console.log('| Bundle | Text | as-is (utf8) | best packed (utf8) | as-is (default) | best packed (default) | as-is gzip | best packed gzip | as-is brotli | best packed brotli |');
-console.log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+log('\n### Summary: as-is vs smallest packed module\n');
+log('| Bundle | Text | as-is (utf8) | best packed (utf8) | as-is (default) | best packed (default) | as-is gzip | best packed gzip | as-is brotli | best packed brotli |');
+log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
 for (const row of results) {
   const best = (key) => {
     let chosen;
@@ -257,11 +259,15 @@ for (const row of results) {
     return `${fmt(chosen[1][key])} (${chosen[0]})`;
   };
   const asis = row.v['as-is'];
-  console.log(
+  log(
     `| ${row.bname.split(':')[0]} | ${fmt(row.text)} | ${fmt(asis.utf8)} | ${best('utf8')} | ${fmt(asis.ascii)} | ${best('ascii')} | ${fmt(asis.gzip)} | ${best('gzip')} | ${fmt(asis.brotli)} | ${best('brotli')} |`,
   );
 }
 
-console.log(
+log(
   '\nNote: dense is not an auto candidate when utf8 is false, so `pack auto (served none)` never chooses a dense row.',
 );
+
+const text = output.join('\n') + '\n';
+writeFileSync(join(root, 'datasets/archive-compare.md'), text);
+process.stdout.write(text);

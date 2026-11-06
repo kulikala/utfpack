@@ -10,5 +10,5 @@ export function unpackSync(s: string): Unpacked {
 }
 
 export async function unpack(s: string): Promise<Unpacked> {
-  return unpackSync(s);
+  return unpackContainer(lzmaDecode(decode91(s)));
 }

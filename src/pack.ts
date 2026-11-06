@@ -4,7 +4,6 @@ import { deflateAsync } from '@gfx/zopfli';
 import { encode91 } from './base91.ts';
 import { packContainer } from './container-pack.ts';
 import { encodeBytes } from './engine.ts';
-import { frame } from './frame.ts';
 import { dense } from './profiles.ts';
 
 export type Codec = 'auto' | 'deflate' | 'lzma';
@@ -32,12 +31,12 @@ export const DECODER_BYTES: Record<
   string,
   { min: number; gzip: number; brotli: number }
 > = {
-  utfpack: { min: 1009, gzip: 607, brotli: 555 },
-  'utfpack/base64': { min: 682, gzip: 428, brotli: 374 },
-  'utfpack/dense': { min: 3154, gzip: 1546, brotli: 1416 },
-  'utfpack/lzma': { min: 3428, gzip: 1745, brotli: 1620 },
-  'utfpack/lzma-base64': { min: 3101, gzip: 1583, brotli: 1476 },
-  'utfpack/lzma-dense': { min: 5610, gzip: 2671, brotli: 2474 },
+  utfpack: { min: 1097, gzip: 676, brotli: 616 },
+  'utfpack/base64': { min: 793, gzip: 501, brotli: 439 },
+  'utfpack/dense': { min: 2934, gzip: 1494, brotli: 1368 },
+  'utfpack/lzma': { min: 3572, gzip: 1855, brotli: 1725 },
+  'utfpack/lzma-base64': { min: 3268, gzip: 1702, brotli: 1573 },
+  'utfpack/lzma-dense': { min: 5407, gzip: 2649, brotli: 2444 },
 };
 
 const require = createRequire(import.meta.url);
@@ -59,7 +58,7 @@ function encodeFormat(data: Uint8Array, format: RealFormat): string {
     case 'base64':
       return Buffer.from(data).toString('base64');
     case 'dense':
-      return encodeBytes(dense, frame(dense, data, false));
+      return encodeBytes(dense, data);
   }
 }
 
@@ -78,7 +77,7 @@ function compressedBytes(data: Uint8Array, served: Served): number {
   }).length;
 }
 
-function estimate(s: string, entry: string, served: Served): number {
+export function estimate(s: string, entry: string, served: Served): number {
   const bytes = new TextEncoder().encode(s);
   const decoder = DECODER_BYTES[entry]!;
   if (served === 'none') return bytes.length + decoder.min;
@@ -86,14 +85,46 @@ function estimate(s: string, entry: string, served: Served): number {
   return compressedBytes(bytes, 'brotli') + decoder.brotli;
 }
 
+function validateOptions(opts: PackOptions): void {
+  if (
+    opts.codec !== undefined &&
+    !['auto', 'deflate', 'lzma'].includes(opts.codec)
+  ) {
+    throw new TypeError(`utfpack: unknown codec: ${String(opts.codec)}`);
+  }
+  if (
+    opts.format !== undefined &&
+    !['auto', 'base91', 'base64', 'dense'].includes(opts.format)
+  ) {
+    throw new TypeError(`utfpack: unknown format: ${String(opts.format)}`);
+  }
+  if (
+    opts.served !== undefined &&
+    !['none', 'gzip', 'brotli'].includes(opts.served)
+  ) {
+    throw new TypeError(`utfpack: unknown served: ${String(opts.served)}`);
+  }
+}
+
 export async function pack(
   files: Record<string, string | Uint8Array>,
   opts: PackOptions = {},
 ): Promise<PackResult> {
-  const entries = Object.entries(files).map(([name, data]) => ({
-    name,
-    data: typeof data === 'string' ? new TextEncoder().encode(data) : data,
-  }));
+  validateOptions(opts);
+
+  const entries = Object.entries(files).map(([name, data]) => {
+    const wellFormed = name as string & { isWellFormed(): boolean };
+    if (!wellFormed.isWellFormed()) {
+      throw new TypeError(`utfpack: malformed file name: ${name}`);
+    }
+    if (typeof data === 'string') {
+      return { name, data: new TextEncoder().encode(data) };
+    }
+    if (!(data instanceof Uint8Array)) {
+      throw new TypeError(`utfpack: file data must be a string or Uint8Array`);
+    }
+    return { name, data };
+  });
   const container = packContainer(entries);
 
   const served = opts.served ?? 'none';
@@ -105,9 +136,10 @@ export async function pack(
     opts.format === undefined || opts.format === 'auto'
       ? ['base91', 'base64', 'dense']
       : [opts.format];
-  const allowDense = opts.format !== 'auto' && opts.format !== undefined
-    ? true
-    : opts.utf8 === true;
+  const allowDense =
+    opts.format !== 'auto' && opts.format !== undefined
+      ? true
+      : opts.utf8 === true;
 
   const compressed = new Map<RealCodec, Uint8Array<ArrayBuffer>>();
   const getCompressed = async (
@@ -117,9 +149,7 @@ export async function pack(
     if (cached !== undefined) return cached;
     const value =
       codec === 'deflate'
-        ? new Uint8Array(
-            await deflateAsync(container, { numiterations: 15 }),
-          )
+        ? new Uint8Array(await deflateAsync(container, { numiterations: 15 }))
         : compressLzma(container);
     compressed.set(codec, value);
     return value;

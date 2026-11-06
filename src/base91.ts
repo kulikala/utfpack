@@ -36,10 +36,10 @@ export function decode91(s: string): Uint8Array<ArrayBuffer> {
   let n = 0;
   let v = -1;
   let o = 0;
-  for (let i = 0; i < s.length; i++) {
-    const k = s.charCodeAt(i);
-    if (k < 32 || k > 126 || k == 34 || k == 60 || k == 92 || k == 96) {
-      throw TypeError('utfpack: invalid character');
+  for (const ch of s) {
+    const k = ch.charCodeAt(0);
+    if (k < 32 || k > 126 || '"<\\`'.includes(ch)) {
+      throw Error('utfpack: invalid character');
     }
     const c = k - 32 - +(k > 34) - +(k > 60) - +(k > 92) - +(k > 96);
     if (v < 0) {

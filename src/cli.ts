@@ -6,18 +6,18 @@ import {
 } from 'node:zlib';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { decode91 } from './base91.ts';
 import { unpackContainer } from './container.ts';
 import type { Unpacked } from './container.ts';
 import { decodeBytes } from './engine.ts';
-import { unframe } from './frame.ts';
 import { lzmaDecode } from './lzma.ts';
 import { DECODER_BYTES, pack } from './pack.ts';
 import type { RealCodec, RealFormat, Served } from './pack.ts';
@@ -112,14 +112,23 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function walk(dir: string, out: string[]): void {
+function skipSymlink(path: string): void {
+  process.stderr.write(`utfpack: skipping symlink: ${path}\n`);
+}
+
+function walk(dir: string, out: string[], exclude: string | undefined): void {
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
     compareStrings(a.name, b.name),
   );
   for (const entry of entries) {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) walk(path, out);
-    else if (entry.isFile()) out.push(path);
+    if (entry.isSymbolicLink()) {
+      skipSymlink(path);
+    } else if (entry.isDirectory()) {
+      walk(path, out, exclude);
+    } else if (entry.isFile()) {
+      if (exclude === undefined || resolve(path) !== exclude) out.push(path);
+    }
   }
 }
 
@@ -136,7 +145,11 @@ function decodeText(data: Uint8Array): string | undefined {
   }
 }
 
-function collect(paths: string[], baseOption: string | undefined): Collected[] {
+function collect(
+  paths: string[],
+  baseOption: string | undefined,
+  exclude?: string,
+): Collected[] {
   if (paths.length === 0) fail('no input paths');
   const explicitBase = baseOption === undefined ? undefined : resolve(baseOption);
   const found: Collected[] = [];
@@ -144,16 +157,22 @@ function collect(paths: string[], baseOption: string | undefined): Collected[] {
   for (const input of paths) {
     const absolute = resolve(input);
     if (!existsSync(absolute)) fail(`no such file or directory: ${input}`);
+    const link = lstatSync(absolute);
+    if (link.isSymbolicLink()) {
+      skipSymlink(input);
+      continue;
+    }
     const stat = statSync(absolute);
     const base = explicitBase ?? dirname(absolute);
     const files: string[] = [];
-    if (stat.isDirectory()) walk(absolute, files);
-    else if (stat.isFile()) files.push(absolute);
-    else fail(`not a regular file or directory: ${input}`);
+    if (stat.isDirectory()) walk(absolute, files, exclude);
+    else if (stat.isFile()) {
+      if (exclude === undefined || absolute !== exclude) files.push(absolute);
+    } else fail(`not a regular file or directory: ${input}`);
 
     for (const file of files) {
       const name = relative(base, file).split(sep).join('/');
-      if (name === '' || name.startsWith('..' + '/')) {
+      if (name === '' || name === '..' || name.startsWith('..' + '/')) {
         fail(`${file} is outside the base directory`);
       }
       found.push({ name, data: new Uint8Array(readFileSync(file)) });
@@ -161,6 +180,11 @@ function collect(paths: string[], baseOption: string | undefined): Collected[] {
   }
 
   found.sort((a, b) => compareStrings(a.name, b.name));
+  for (let i = 1; i < found.length; i++) {
+    if (found[i]!.name === found[i - 1]!.name) {
+      fail(`duplicate name: ${found[i]!.name}`);
+    }
+  }
   return found;
 }
 
@@ -180,15 +204,27 @@ function textRecord(files: Collected[]): Record<string, string> | undefined {
   return record;
 }
 
-async function minifiedSizes(source: string): Promise<{ utf8: number; ascii: number }> {
-  const { transformSync } = await import('esbuild');
-  const utf8 = transformSync(source, {
+interface AsisSizes {
+  utf8: number;
+  ascii: number;
+  notMinified: boolean;
+}
+
+async function asisSizes(source: string): Promise<AsisSizes> {
+  let esbuild: typeof import('esbuild');
+  try {
+    esbuild = await import('esbuild');
+  } catch {
+    const bytes = Buffer.byteLength(source, 'utf8');
+    return { utf8: bytes, ascii: bytes, notMinified: true };
+  }
+  const utf8 = esbuild.transformSync(source, {
     minify: true,
     charset: 'utf8',
     loader: 'js',
     format: 'esm',
   }).code;
-  const ascii = transformSync(source, {
+  const ascii = esbuild.transformSync(source, {
     minify: true,
     loader: 'js',
     format: 'esm',
@@ -196,6 +232,7 @@ async function minifiedSizes(source: string): Promise<{ utf8: number; ascii: num
   return {
     utf8: Buffer.byteLength(utf8, 'utf8'),
     ascii: Buffer.byteLength(ascii, 'utf8'),
+    notMinified: false,
   };
 }
 
@@ -220,7 +257,12 @@ async function commandPack(args: string[]): Promise<void> {
   }
   if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
 
-  const files = collect(parsed.positional, parsed.values.get('--base'));
+  const output = parsed.values.get('-o');
+  const files = collect(
+    parsed.positional,
+    parsed.values.get('--base'),
+    output === undefined ? undefined : resolve(output),
+  );
   const result = await pack(asRecord(files), {
     codec,
     format,
@@ -229,7 +271,6 @@ async function commandPack(args: string[]): Promise<void> {
   });
 
   const content = parsed.flags.has('--string') ? result.string : result.module;
-  const output = parsed.values.get('-o');
   if (output === undefined) {
     process.stdout.write(content);
   } else {
@@ -237,7 +278,11 @@ async function commandPack(args: string[]): Promise<void> {
   }
 
   const source = asisSource(files);
-  const asis = source === undefined ? 'n/a' : String((await minifiedSizes(source)).utf8);
+  let asis = 'n/a';
+  if (source !== undefined) {
+    const sizes = await asisSizes(source);
+    asis = `${sizes.utf8}${sizes.notMinified ? ' (not minified)' : ''}`;
+  }
   process.stderr.write(
     `codec=${result.codec} format=${result.format} entry=${result.entry} output=${Buffer.byteLength(content, 'utf8')} as-is=${asis}\n`,
   );
@@ -255,24 +300,51 @@ function decodePayload(entry: string, value: string): Uint8Array<ArrayBuffer> {
     case 'utfpack/base64':
       return new Uint8Array(inflateRawSync(base64ToBytes(value)));
     case 'utfpack/dense':
-      return new Uint8Array(inflateRawSync(unframe(decodeBytes(dense, value)).body));
+      return new Uint8Array(inflateRawSync(decodeBytes(dense, value)));
     case 'utfpack/lzma':
       return lzmaDecode(decode91(value));
     case 'utfpack/lzma-base64':
       return lzmaDecode(base64ToBytes(value));
     case 'utfpack/lzma-dense':
-      return lzmaDecode(unframe(decodeBytes(dense, value)).body);
+      return lzmaDecode(decodeBytes(dense, value));
     default:
       fail(`unknown entry: ${entry}`);
   }
 }
 
-function safeName(name: string): void {
-  if (name === '' || name.startsWith('/') || isAbsolute(name) || name.includes('\\')) {
-    fail(`unsafe path in archive: ${name}`);
+function validateNames(names: string[]): void {
+  const set = new Set<string>();
+  for (const name of names) {
+    if (
+      name === '' ||
+      name.startsWith('/') ||
+      name.endsWith('/') ||
+      name.includes('\0') ||
+      name.includes('\\')
+    ) {
+      fail(`unsafe path in archive: ${name}`);
+    }
+    const parts = name.split('/');
+    for (const part of parts) {
+      if (
+        part === '' ||
+        part === '.' ||
+        part === '..' ||
+        /^[A-Za-z]:/.test(part)
+      ) {
+        fail(`unsafe path in archive: ${name}`);
+      }
+    }
+    if (set.has(name)) fail(`duplicate name: ${name}`);
+    set.add(name);
   }
-  for (const part of name.split('/')) {
-    if (part === '..') fail(`unsafe path in archive: ${name}`);
+  for (const name of set) {
+    let index = name.indexOf('/');
+    while (index >= 0) {
+      const prefix = name.slice(0, index);
+      if (set.has(prefix)) fail(`path conflicts with a file: ${name}`);
+      index = name.indexOf('/', index + 1);
+    }
   }
 }
 
@@ -302,8 +374,10 @@ async function commandUnpack(args: string[]): Promise<void> {
   if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
 
   const decoded: Unpacked = unpackContainer(decodePayload(entry, string));
-  for (const [name, data] of Object.entries(decoded)) {
-    safeName(name);
+  const names = Object.keys(decoded);
+  validateNames(names);
+  for (const name of names) {
+    const data = decoded[name]!;
     const target = join(outDir, name);
     mkdirSync(dirname(target), { recursive: true });
     if (typeof data === 'string') writeFileSync(target, data, 'utf8');
@@ -349,7 +423,7 @@ async function commandStats(args: string[]): Promise<void> {
   }
 
   const source = asisSource(files);
-  const asis = source === undefined ? undefined : await minifiedSizes(source);
+  const asis = source === undefined ? undefined : await asisSizes(source);
 
   const header = [
     'Candidate',
@@ -371,8 +445,9 @@ async function commandStats(args: string[]): Promise<void> {
   if (asis === undefined) {
     console.log(`| as-is | - | - | - | - | - | n/a | n/a |`);
   } else {
+    const note = asis.notMinified ? ' (not minified)' : '';
     console.log(
-      `| as-is | - | - | - | - | - | ${asis.utf8} | ${asis.ascii} |`,
+      `| as-is | - | - | - | - | - | ${asis.utf8}${note} | ${asis.ascii}${note} |`,
     );
   }
 }
