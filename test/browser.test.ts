@@ -145,7 +145,20 @@ describe('browser entries', () => {
   }
 });
 
-describe('browser: one HTML file made by CLI scene mode', () => {
+const sceneRunners: { title: string; command: string; script: string }[] = [
+  {
+    title: 'browser: one HTML file made by CLI scene mode',
+    command: process.execPath,
+    script: join(process.cwd(), 'bin/utfpack.js'),
+  },
+  {
+    title: 'browser: one HTML file made by Python scene mode',
+    command: 'python3',
+    script: join(process.cwd(), 'python/utfpack_pack.py'),
+  },
+];
+
+for (const runner of sceneRunners) describe(runner.title, () => {
   const sceneFiles: Record<string, Record<string, string | Uint8Array>> = {
     alpha: {
       'hello.txt': 'こんにちは世界 🙂\n',
@@ -164,6 +177,7 @@ describe('browser: one HTML file made by CLI scene mode', () => {
       sync: false,
     },
     { label: 'lzma with --sync', args: ['--codec', 'lzma', '--sync'], sync: true },
+    { label: 'auto selection', args: [], sync: false },
   ];
 
   for (const { label, args, sync } of cases) {
@@ -182,8 +196,8 @@ describe('browser: one HTML file made by CLI scene mode', () => {
         }
         const out = join(dir, 'body.html');
         const result = spawnSync(
-          process.execPath,
-          [join(process.cwd(), 'bin/utfpack.js'), 'pack', ...cliArgs, '-o', out, ...args],
+          runner.command,
+          [runner.script, 'pack', ...cliArgs, '-o', out, ...args],
           { encoding: 'utf8' },
         );
         expect(result.status, result.stderr).toBe(0);
