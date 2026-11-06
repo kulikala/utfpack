@@ -529,6 +529,35 @@ describe('CLI', () => {
     ).toBe(`${sriJson['base64.mjs']}\n`);
   });
 
+  test('cdn --emit importmap --csp prints the sha256 of the exact script text to stderr', async () => {
+    const { createHash } = await import('node:crypto');
+    for (const args of [
+      ['--entry', 'utfpack/lzma'],
+      ['--entry', 'utfpack', '--entry', 'utfpack/base64', '--base', local],
+    ]) {
+      const r = cli(['cdn', ...args, '--emit', 'importmap', '--csp']);
+      expect(r.status, r.stderr).toBe(0);
+      const open = '<script type="importmap">';
+      const text = r.stdout.slice(open.length, r.stdout.indexOf('</script>'));
+      expect(r.stdout.startsWith(open)).toBe(true);
+      const expected = `'sha256-${createHash('sha256').update(text, 'utf8').digest('base64')}'`;
+      expect(r.stderr).toBe(`${expected}\n`);
+      expect(cspHashes(r.stdout)).toEqual([expected]);
+      // the stdout is the same with and without --csp
+      expect(r.stdout).toBe(cli(['cdn', ...args, '--emit', 'importmap']).stdout);
+    }
+  });
+
+  test('cdn --csp without --emit importmap is an error', () => {
+    for (const emitMode of ['tag', 'url', 'sri']) {
+      const r = cli(['cdn', '--entry', 'utfpack', '--emit', emitMode, '--csp']);
+      expect(r.status, emitMode).toBe(1);
+      expect(r.stdout, emitMode).toBe('');
+      expect(r.stderr, emitMode).toMatch(/^utfpack: --csp needs --emit importmap/);
+    }
+    expect(cli(['cdn', '--entry', 'utfpack', '--csp']).status).toBe(1);
+  });
+
   test('cdn command errors', () => {
     for (const args of [
       [],

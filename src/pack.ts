@@ -300,11 +300,13 @@ export function cdnImportMap(entries: readonly string[], base: string): string {
 
 /**
  * The CSP source expressions (`'sha256-…'`) of the inline scripts in an html
- * output, in order. Scripts with attributes (the CDN tag) are not inline.
+ * output, in order: the `<script>` elements and the `<script type="importmap">`
+ * element of `cdnImportMap`. Scripts with other attributes (the CDN tag) are
+ * not inline. The hash covers the exact text between the tags.
  */
 export function cspHashes(html: string): string[] {
   const hashes: string[] = [];
-  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+  for (const match of html.matchAll(/<script(?: type="importmap")?>([\s\S]*?)<\/script>/g)) {
     const digest = createHash('sha256').update(match[1]!, 'utf8').digest('base64');
     hashes.push(`'sha256-${digest}'`);
   }

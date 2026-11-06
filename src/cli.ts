@@ -64,7 +64,7 @@ function usage(): string {
     '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp]',
     '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp] [--codec …] [--format …] [--served …] [--utf8]',
     '  utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]',
-    '  utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs]',
+    '  utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs] [--csp]',
     '  utfpack unpack <file> -d <dir> [--entry <name>]',
     '  utfpack stats <paths…> [--base <dir>]',
   ].join('\n');
@@ -501,7 +501,7 @@ async function commandCdn(args: string[]): Promise<void> {
   const parsed = parseArgs(
     args,
     new Set(['--entry', '--base', '--emit', '--kind']),
-    new Set(),
+    new Set(['--csp']),
   );
   if (parsed.positional.length > 0) fail('cdn takes no input paths');
   const entries = parsed.lists.get('--entry');
@@ -521,14 +521,20 @@ async function commandCdn(args: string[]): Promise<void> {
   if (mode === 'importmap' && parsed.values.has('--kind')) {
     fail('--emit importmap always uses the .mjs files; --kind does not apply');
   }
+  if (parsed.flags.has('--csp') && mode !== 'importmap') {
+    fail(`--csp needs --emit importmap, not ${mode}`);
+  }
   const entry = entries[0]!;
   switch (mode) {
     case 'tag':
       process.stdout.write(cdnTag(entry, base));
       break;
-    case 'importmap':
-      process.stdout.write(cdnImportMap(entries, base));
+    case 'importmap': {
+      const map = cdnImportMap(entries, base);
+      process.stdout.write(map);
+      if (parsed.flags.has('--csp')) writeCsp(parsed, map);
       break;
+    }
     case 'url':
       process.stdout.write(`${cdnUrl(base, entry, kind as CdnKind)}\n`);
       break;
