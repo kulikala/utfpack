@@ -1,3 +1,8 @@
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { chromium } from 'playwright-core';
 import type { Browser, Page } from 'playwright-core';
@@ -137,5 +142,95 @@ describe('browser entries', () => {
         }
       },
     );
+  }
+});
+
+describe('browser: one HTML file made by CLI scene mode', () => {
+  const sceneFiles: Record<string, Record<string, string | Uint8Array>> = {
+    alpha: {
+      'hello.txt': 'こんにちは世界 🙂\n',
+      'nested/notes.md': '# Notes\n\nHello, 世界.\n',
+    },
+    beta: {
+      'image.bin': randomBytes(2048, 0x2468ace0),
+      'readme.txt': 'plain ascii\n',
+    },
+  };
+
+  const cases: { label: string; args: string[]; sync: boolean }[] = [
+    {
+      label: 'deflate (dense, async)',
+      args: ['--codec', 'deflate', '--format', 'dense'],
+      sync: false,
+    },
+    { label: 'lzma with --sync', args: ['--codec', 'lzma', '--sync'], sync: true },
+  ];
+
+  for (const { label, args, sync } of cases) {
+    test(label, { timeout: 120_000 }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'utfpack-scene-'));
+      try {
+        const cliArgs: string[] = [];
+        for (const [scene, files] of Object.entries(sceneFiles)) {
+          const sceneDir = join(dir, scene);
+          for (const [name, data] of Object.entries(files)) {
+            const target = join(sceneDir, name);
+            mkdirSync(join(target, '..'), { recursive: true });
+            writeFileSync(target, data);
+          }
+          cliArgs.push('--scene', `${scene}=${sceneDir}`);
+        }
+        const out = join(dir, 'body.html');
+        const result = spawnSync(
+          process.execPath,
+          [join(process.cwd(), 'bin/utfpack.js'), 'pack', ...cliArgs, '-o', out, ...args],
+          { encoding: 'utf8' },
+        );
+        expect(result.status, result.stderr).toBe(0);
+
+        const body = readFileSync(out, 'utf8');
+        const page2 = join(dir, 'page.html');
+        writeFileSync(
+          page2,
+          `<!doctype html><meta charset="utf-8">${body}<body></body>\n`,
+        );
+
+        const tab = await browser.newPage();
+        try {
+          const errors: string[] = [];
+          tab.on('pageerror', (error) => errors.push(error.message));
+          await tab.goto(pathToFileURL(page2).href);
+          const got = await tab.evaluate(async () => {
+            const plain = (value: unknown): string | number[] =>
+              typeof value === 'string' ? value : Array.from(value as Uint8Array);
+            const g = globalThis as unknown as Record<string, unknown>;
+            const out: Record<string, Record<string, string | number[]>> = {};
+            const isPromise: Record<string, boolean> = {};
+            for (const scene of ['alpha', 'beta']) {
+              isPromise[scene] = g[scene] instanceof Promise;
+              const record = (await g[scene]) as Record<string, unknown>;
+              out[scene] = Object.fromEntries(
+                Object.entries(record).map(([name, value]) => [name, plain(value)]),
+              );
+            }
+            return { out, isPromise };
+          });
+          expect(errors).toEqual([]);
+
+          for (const [scene, files] of Object.entries(sceneFiles)) {
+            const want: Record<string, string | number[]> = {};
+            for (const [name, data] of Object.entries(files)) {
+              want[name] = typeof data === 'string' ? data : Array.from(data);
+            }
+            expect(got.out[scene], scene).toEqual(want);
+            expect(got.isPromise[scene], `${scene} is a promise`).toBe(!sync);
+          }
+        } finally {
+          await tab.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   }
 });

@@ -1,6 +1,7 @@
 import { build } from 'esbuild';
 import { constants, brotliCompressSync, gzipSync } from 'node:zlib';
-import { DECODER_BYTES } from '../src/pack.ts';
+import { readFileSync } from 'node:fs';
+import { DECODER_BYTES, GLOBAL_DECODER_BYTES } from '../src/pack.ts';
 
 interface Entry {
   entry: string;
@@ -23,6 +24,33 @@ const entries: Entry[] = [
   { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3600 },
   { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3300 },
   { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 5800 },
+];
+
+interface GlobalEntry {
+  entry: string;
+  file: string;
+  budget: number;
+}
+
+const globalEntries: GlobalEntry[] = [
+  { entry: 'utfpack', file: 'utfpack.js', budget: 1300 },
+  { entry: 'utfpack/base64', file: 'base64.js', budget: 1000 },
+  { entry: 'utfpack/dense', file: 'dense.js', budget: 3600 },
+  { entry: 'utfpack/lzma', file: 'lzma.js', budget: 4300 },
+  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.js', budget: 4000 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 6300 },
+];
+
+const dangerous: { label: string; test: (text: string) => boolean }[] = [
+  { label: '</script', test: (t) => t.toLowerCase().includes('</script') },
+  { label: '<!--', test: (t) => t.includes('<!--') },
+  { label: '<script', test: (t) => t.toLowerCase().includes('<script') },
+  { label: 'NUL', test: (t) => t.includes('\u0000') },
+  { label: 'CR', test: (t) => t.includes('\r') },
+  { label: 'U+2028', test: (t) => t.includes('\u2028') },
+  { label: 'U+2029', test: (t) => t.includes('\u2029') },
+  { label: 'eval(', test: (t) => t.includes('eval(') },
+  { label: 'new Function', test: (t) => /new\s+Function/.test(t) },
 ];
 
 async function measure(entry: string): Promise<Measured> {
@@ -122,6 +150,70 @@ async function main(): Promise<void> {
       );
       console.log();
     }
+  }
+  console.log();
+
+  console.log('## Global decoders (dist/global)');
+  console.log();
+  console.log('| File | Metric | Measured | Budget / GLOBAL_DECODER_BYTES | Result |');
+  console.log('|---|---|---:|---:|---|');
+  const globalTexts: { file: string; text: string }[] = [];
+  for (const g of globalEntries) {
+    const bytes = readFileSync(new URL(`../dist/global/${g.file}`, import.meta.url));
+    const text = bytes.toString('utf8');
+    globalTexts.push({ file: g.file, text });
+    const actual = {
+      min: bytes.length,
+      gzip: gzipSync(bytes, { level: 9 }).length,
+      brotli: brotliCompressSync(bytes, {
+        params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+      }).length,
+    };
+    const budgetPass = actual.min <= g.budget;
+    if (!budgetPass) failed = true;
+    console.log(
+      `| ${g.file} | min (budget) | ${actual.min} | ${g.budget} | ${budgetPass ? 'PASS' : 'FAIL'} |`,
+    );
+    const constant = GLOBAL_DECODER_BYTES[g.entry];
+    for (const metric of ['min', 'gzip', 'brotli'] as const) {
+      const expected = constant?.[metric];
+      const pass = expected === actual[metric];
+      if (!pass) failed = true;
+      console.log(
+        `| ${g.file} | ${metric} | ${actual[metric]} | ${expected ?? 'missing'} | ${pass ? 'PASS' : 'FAIL'} |`,
+      );
+    }
+    if (
+      constant === undefined ||
+      constant.min !== actual.min ||
+      constant.gzip !== actual.gzip ||
+      constant.brotli !== actual.brotli
+    ) {
+      console.log();
+      console.log(
+        `  correct GLOBAL_DECODER_BYTES[${JSON.stringify(g.entry)}] = { min: ${actual.min}, gzip: ${actual.gzip}, brotli: ${actual.brotli} };`,
+      );
+      console.log();
+    }
+    const starts = text.startsWith('var utfpack=');
+    if (!starts) failed = true;
+    console.log(
+      `| ${g.file} | starts with var utfpack= | ${starts ? 'yes' : 'no'} | yes | ${starts ? 'PASS' : 'FAIL'} |`,
+    );
+  }
+  console.log();
+
+  console.log('## Global decoders: forbidden sequences');
+  console.log();
+  console.log('| File | Found | Result |');
+  console.log('|---|---|---|');
+  for (const { file, text } of globalTexts) {
+    const found = dangerous.filter((d) => d.test(text)).map((d) => d.label);
+    const clean = found.length === 0;
+    if (!clean) failed = true;
+    console.log(
+      `| ${file} | ${clean ? 'none' : found.join(', ')} | ${clean ? 'PASS' : 'FAIL'} |`,
+    );
   }
   console.log();
 

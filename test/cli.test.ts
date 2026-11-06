@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, test } from 'vitest';
-import { pack } from '../src/pack.ts';
+import { decoderScript, pack } from '../src/pack.ts';
 import type { RealCodec, RealFormat } from '../src/pack.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
@@ -326,4 +326,208 @@ describe('CLI pack and unpack', () => {
     },
   );
 
+});
+
+const allEntries = [
+  'utfpack',
+  'utfpack/base64',
+  'utfpack/dense',
+  'utfpack/lzma',
+  'utfpack/lzma-base64',
+  'utfpack/lzma-dense',
+];
+
+describe('CLI decoder', () => {
+  test('script (default) copies the bundled decoder', async () => {
+    for (const entry of allEntries) {
+      const result = run(['decoder', '--entry', entry]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe((await decoderScript(entry)) + '\n');
+      expect(result.stdout.startsWith('var utfpack=')).toBe(true);
+    }
+  });
+
+  test('html wraps the decoder in one script element', async () => {
+    const result = run(['decoder', '--entry', 'utfpack/lzma', '--emit', 'html']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(
+      `<script>${await decoderScript('utfpack/lzma')}</script>\n`,
+    );
+  });
+
+  test('--global renames the variable and -o writes a file', async () => {
+    const out = join(root, 'decoder-foo.js');
+    const result = run([
+      'decoder',
+      '--entry',
+      'utfpack/base64',
+      '--global',
+      'foo',
+      '-o',
+      out,
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe('');
+    expect(readFileSync(out, 'utf8')).toBe(
+      (await decoderScript('utfpack/base64', { global: 'foo' })) + '\n',
+    );
+    expect(readFileSync(out, 'utf8').startsWith('var foo=')).toBe(true);
+  });
+
+  test('bad arguments exit with code 1', () => {
+    for (const args of [
+      ['decoder'],
+      ['decoder', '--entry', 'utfpack/nope'],
+      ['decoder', '--entry', 'utfpack', '--global', 'a-b'],
+      ['decoder', '--entry', 'utfpack', '--emit', 'module'],
+    ]) {
+      const result = run(args);
+      expect(result.status, args.join(' ')).toBe(1);
+      expect(result.stderr).toMatch(/^utfpack: /);
+    }
+  });
+});
+
+describe('CLI pack output shapes', () => {
+  const file = join(source, 'a.txt');
+
+  test('--emit script and html', () => {
+    const script = run(['pack', file, '--emit', 'script', '--codec', 'deflate']);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stdout).toMatch(
+      /^globalThis\.utfpackData=utfpack\.unpack\("[^"\\\n]*"\);\n$/,
+    );
+
+    const html = run(['pack', file, '--emit', 'html', '--codec', 'deflate']);
+    expect(html.status, html.stderr).toBe(0);
+    expect(html.stdout).toBe(`<script>${script.stdout.slice(0, -1)}</script>\n`);
+  });
+
+  test('--name and --global', () => {
+    const result = run([
+      'pack',
+      file,
+      '--emit',
+      'script',
+      '--codec',
+      'deflate',
+      '--name',
+      'doc',
+      '--global',
+      'up',
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.startsWith('globalThis.doc=up.unpack("')).toBe(true);
+    for (const flag of ['--name', '--global']) {
+      const bad = run(['pack', file, '--emit', 'script', flag, '1x']);
+      expect(bad.status, flag).toBe(1);
+    }
+  });
+
+  test('--string is the same as --emit string', () => {
+    const a = run(['pack', file, '--string', '--codec', 'deflate']);
+    const b = run(['pack', file, '--emit', 'string', '--codec', 'deflate']);
+    expect(a.status, a.stderr).toBe(0);
+    expect(b.status, b.stderr).toBe(0);
+    expect(a.stdout).toBe(b.stdout);
+    expect(a.stdout.endsWith('\n')).toBe(false);
+  });
+
+  test('--sync uses unpackSync and needs lzma', () => {
+    const ok = run(['pack', file, '--emit', 'script', '--codec', 'lzma', '--sync']);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stdout).toContain('utfpack.unpackSync("');
+
+    const auto = run(['pack', file, '--emit', 'html', '--sync']);
+    expect(auto.status, auto.stderr).toBe(0);
+    expect(auto.stdout).toContain('utfpack.unpackSync("');
+
+    const bad = run(['pack', file, '--emit', 'script', '--codec', 'deflate', '--sync']);
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toMatch(/^utfpack: /);
+  });
+
+  test('unknown --emit exits with code 1', () => {
+    const result = run(['pack', file, '--emit', 'xml']);
+    expect(result.status).toBe(1);
+  });
+});
+
+describe('CLI pack scenes', () => {
+  const sceneArgs = [
+    '--scene',
+    `docs=${source}`,
+    '--scene',
+    `one=${join(source, 'a.txt')}`,
+  ];
+
+  test('two scenes with a decoder', async () => {
+    const out = join(root, 'scenes.html');
+    const result = run(['pack', ...sceneArgs, '-o', out, '--codec', 'deflate']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toMatch(/codec=deflate format=\w+ entry=\S+ decoder=\d+ scenes: docs=\d+ one=\d+/);
+    const html = readFileSync(out, 'utf8');
+    expect(html.startsWith('<script>var utfpack=')).toBe(true);
+    expect(html.split('var utfpack=').length - 1).toBe(1);
+    expect(html).toContain('<script>globalThis.docs=utfpack.unpack("');
+    expect(html).toContain('<script>globalThis.one=utfpack.unpack("');
+    expect(html.split('<script>').length - 1).toBe(3);
+  });
+
+  test('--no-decoder omits the decoder; --emit script; --global; --sync', () => {
+    const html = run(['pack', ...sceneArgs, '--no-decoder', '--codec', 'deflate']);
+    expect(html.status, html.stderr).toBe(0);
+    expect(html.stdout).not.toContain('var utfpack=');
+    expect(html.stdout.split('<script>').length - 1).toBe(2);
+
+    const script = run([
+      'pack',
+      ...sceneArgs,
+      '--emit',
+      'script',
+      '--global',
+      'g',
+      '--sync',
+    ]);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stdout.startsWith('var g=')).toBe(true);
+    expect(script.stdout).toContain('\nglobalThis.docs=g.unpackSync("');
+    expect(script.stdout).toContain('\nglobalThis.one=g.unpackSync("');
+  });
+
+  test('the scene files are the same files as a single pack', async () => {
+    const result = run(['pack', ...sceneArgs, '--codec', 'deflate', '--format', 'base64']);
+    expect(result.status, result.stderr).toBe(0);
+    const single = await pack(expectedRecord(), {
+      codec: 'deflate',
+      format: 'base64',
+    });
+    expect(result.stdout).toContain(JSON.stringify(single.string));
+  });
+
+  test('scene mode with input paths exits with code 1', () => {
+    const result = run(['pack', source, ...sceneArgs]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/^utfpack: /);
+  });
+
+  test('bad scene arguments exit with code 1', () => {
+    for (const args of [
+      ['--scene', `a-b=${source}`],
+      ['--scene', source],
+      ['--scene', `a=${source}`, '--scene', `a=${source}`],
+      ['--scene', `a=${join(root, 'missing')}`],
+      ['--scene', `a=${source}`, '--emit', 'module'],
+      ['--scene', `a=${source}`, '--base', source],
+    ]) {
+      const result = run(['pack', ...args]);
+      expect(result.status, args.join(' ')).toBe(1);
+      expect(result.stderr).toMatch(/^utfpack: /);
+    }
+  });
+
+  test('--no-decoder without --scene exits with code 1', () => {
+    const result = run(['pack', join(source, 'a.txt'), '--no-decoder']);
+    expect(result.status).toBe(1);
+  });
 });

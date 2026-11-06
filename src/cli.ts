@@ -19,7 +19,15 @@ import { unpackContainer } from './container.ts';
 import type { Unpacked } from './container.ts';
 import { decodeBytes } from './engine.ts';
 import { lzmaDecode } from './lzma.ts';
-import { DECODER_BYTES, pack } from './pack.ts';
+import {
+  DECODER_BYTES,
+  GLOBAL_DECODER_BYTES,
+  decoderScript,
+  emit,
+  emitScenes,
+  pack,
+  packScenes,
+} from './pack.ts';
 import type { RealCodec, RealFormat, Served } from './pack.ts';
 import { dense } from './profiles.ts';
 
@@ -32,16 +40,21 @@ const ENTRY_NAMES = new Set([
   'utfpack/lzma-dense',
 ]);
 
+const EMIT_MODES = new Set(['module', 'string', 'script', 'html']);
+
 type Parsed = {
   positional: string[];
   values: Map<string, string>;
+  lists: Map<string, string[]>;
   flags: Set<string>;
 };
 
 function usage(): string {
   return [
     'usage:',
-    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--string]',
+    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync]',
+    '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--codec …] [--format …] [--served …] [--utf8]',
+    '  utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]',
     '  utfpack unpack <file> -d <dir> [--entry <name>]',
     '  utfpack stats <paths…> [--base <dir>]',
   ].join('\n');
@@ -54,7 +67,14 @@ function parseArgs(
 ): Parsed {
   const positional: string[] = [];
   const values = new Map<string, string>();
+  const lists = new Map<string, string[]>();
   const flags = new Set<string>();
+  const setValue = (name: string, value: string): void => {
+    values.set(name, value);
+    const list = lists.get(name);
+    if (list === undefined) lists.set(name, [value]);
+    else list.push(value);
+  };
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -67,7 +87,7 @@ function parseArgs(
       if (eq >= 0) {
         const name = arg.slice(0, eq);
         if (!valueFlags.has(name)) fail(`unknown option ${name}`);
-        values.set(name, arg.slice(eq + 1));
+        setValue(name, arg.slice(eq + 1));
         continue;
       }
       if (boolFlags.has(arg)) {
@@ -77,7 +97,7 @@ function parseArgs(
       if (valueFlags.has(arg)) {
         const value = args[i + 1];
         if (value === undefined) fail(`${arg} needs a value`);
-        values.set(arg, value);
+        setValue(arg, value);
         i++;
         continue;
       }
@@ -92,7 +112,7 @@ function parseArgs(
       if (valueFlags.has(name)) {
         const value = args[i + 1];
         if (value === undefined) fail(`${name} needs a value`);
-        values.set(name, value);
+        setValue(name, value);
         i++;
         continue;
       }
@@ -101,7 +121,7 @@ function parseArgs(
     positional.push(arg);
   }
 
-  return { positional, values, flags };
+  return { positional, values, lists, flags };
 }
 
 function fail(message: string): never {
@@ -242,13 +262,119 @@ function asisSource(files: Collected[]): string | undefined {
   return `export default ${JSON.stringify(texts)};`;
 }
 
+const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function needIdentifier(value: string, label: string): void {
+  if (!IDENTIFIER.test(value)) fail(`${label} is not a JS identifier: ${value}`);
+}
+
+async function commandPackScenes(
+  parsed: Parsed,
+  scenes: string[],
+  output: string | undefined,
+): Promise<void> {
+  if (parsed.positional.length > 0) {
+    fail('--scene cannot be combined with input paths');
+  }
+  if (parsed.values.has('--base')) fail('--scene cannot be combined with --base');
+  if (parsed.values.has('--name')) fail('--scene cannot be combined with --name');
+  if (parsed.flags.has('--string')) fail('--scene cannot be combined with --string');
+  const emitValue = parsed.values.get('--emit') ?? 'html';
+  if (emitValue !== 'script' && emitValue !== 'html') {
+    fail(`--scene needs --emit script or html, not ${emitValue}`);
+  }
+  // --sync は LZMA の入口にしかないので、codec の指定が無ければ LZMA に絞る
+  const codec = (parsed.values.get('--codec') ??
+    (parsed.flags.has('--sync') ? 'lzma' : 'auto')) as RealCodec | 'auto';
+  const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
+  const served = (parsed.values.get('--served') ?? 'none') as Served;
+  if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
+  if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
+    fail(`unknown format: ${format}`);
+  }
+  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
+  const global = parsed.values.get('--global');
+  if (global !== undefined) needIdentifier(global, '--global');
+
+  const exclude = output === undefined ? undefined : resolve(output);
+  const record: Record<string, Record<string, Uint8Array>> = {};
+  for (const spec of scenes) {
+    const eq = spec.indexOf('=');
+    if (eq <= 0) fail(`--scene needs <name>=<path>: ${spec}`);
+    const name = spec.slice(0, eq);
+    const path = spec.slice(eq + 1);
+    needIdentifier(name, 'scene name');
+    if (Object.prototype.hasOwnProperty.call(record, name)) {
+      fail(`duplicate scene name: ${name}`);
+    }
+    if (path === '') fail(`--scene needs <name>=<path>: ${spec}`);
+    const isDirectory = existsSync(path) && statSync(path).isDirectory();
+    const files = collect([path], isDirectory ? path : undefined, exclude);
+    Object.defineProperty(record, name, {
+      value: asRecord(files),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  const result = await packScenes(record, {
+    codec,
+    format,
+    served,
+    utf8: parsed.flags.has('--utf8'),
+  });
+  const withDecoder = !parsed.flags.has('--no-decoder');
+  const sync = parsed.flags.has('--sync');
+  const content = await emitScenes(result, emitValue, {
+    ...(global === undefined ? {} : { global }),
+    sync,
+    decoder: withDecoder,
+  });
+  if (output === undefined) {
+    process.stdout.write(content);
+  } else {
+    writeFileSync(output, content);
+  }
+
+  const decoderBytes = withDecoder
+    ? GLOBAL_DECODER_BYTES[result.entry]!.min
+    : 0;
+  const sceneBytes = Object.entries(result.strings)
+    .map(([name, string]) => `${name}=${Buffer.byteLength(string, 'utf8')}`)
+    .join(' ');
+  process.stderr.write(
+    `codec=${result.codec} format=${result.format} entry=${result.entry} decoder=${decoderBytes} scenes: ${sceneBytes} output=${Buffer.byteLength(content, 'utf8')}\n`,
+  );
+}
+
 async function commandPack(args: string[]): Promise<void> {
   const parsed = parseArgs(
     args,
-    new Set(['-o', '--base', '--codec', '--format', '--served']),
-    new Set(['--utf8', '--string']),
+    new Set([
+      '-o',
+      '--base',
+      '--codec',
+      '--format',
+      '--served',
+      '--emit',
+      '--name',
+      '--global',
+      '--scene',
+    ]),
+    new Set(['--utf8', '--string', '--sync', '--no-decoder']),
   );
-  const codec = (parsed.values.get('--codec') ?? 'auto') as RealCodec | 'auto';
+  const output = parsed.values.get('-o');
+  const scenes = parsed.lists.get('--scene');
+  if (scenes !== undefined) {
+    await commandPackScenes(parsed, scenes, output);
+    return;
+  }
+  if (parsed.flags.has('--no-decoder')) fail('--no-decoder needs --scene');
+
+  // --sync は LZMA の入口にしかないので、codec の指定が無ければ LZMA に絞る
+  const codec = (parsed.values.get('--codec') ??
+    (parsed.flags.has('--sync') ? 'lzma' : 'auto')) as RealCodec | 'auto';
   const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
   const served = (parsed.values.get('--served') ?? 'none') as Served;
   if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
@@ -257,7 +383,23 @@ async function commandPack(args: string[]): Promise<void> {
   }
   if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
 
-  const output = parsed.values.get('-o');
+  const emitOption = parsed.values.get('--emit');
+  if (emitOption !== undefined && !EMIT_MODES.has(emitOption)) {
+    fail(`unknown emit mode: ${emitOption}`);
+  }
+  if (parsed.flags.has('--string') && emitOption !== undefined && emitOption !== 'string') {
+    fail('--string conflicts with --emit ' + emitOption);
+  }
+  const mode = (parsed.flags.has('--string') ? 'string' : (emitOption ?? 'module')) as
+    | 'module'
+    | 'string'
+    | 'script'
+    | 'html';
+  const name = parsed.values.get('--name');
+  const global = parsed.values.get('--global');
+  if (name !== undefined) needIdentifier(name, '--name');
+  if (global !== undefined) needIdentifier(global, '--global');
+
   const files = collect(
     parsed.positional,
     parsed.values.get('--base'),
@@ -270,7 +412,11 @@ async function commandPack(args: string[]): Promise<void> {
     utf8: parsed.flags.has('--utf8'),
   });
 
-  const content = parsed.flags.has('--string') ? result.string : result.module;
+  const content = emit(result, mode, {
+    ...(name === undefined ? {} : { name }),
+    ...(global === undefined ? {} : { global }),
+    sync: parsed.flags.has('--sync'),
+  });
   if (output === undefined) {
     process.stdout.write(content);
   } else {
@@ -286,6 +432,33 @@ async function commandPack(args: string[]): Promise<void> {
   process.stderr.write(
     `codec=${result.codec} format=${result.format} entry=${result.entry} output=${Buffer.byteLength(content, 'utf8')} as-is=${asis}\n`,
   );
+}
+
+async function commandDecoder(args: string[]): Promise<void> {
+  const parsed = parseArgs(
+    args,
+    new Set(['--entry', '--emit', '--global', '-o']),
+    new Set(),
+  );
+  if (parsed.positional.length > 0) fail('decoder takes no input paths');
+  const entry = parsed.values.get('--entry');
+  if (entry === undefined) fail('decoder needs --entry <entry>');
+  if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
+  const mode = parsed.values.get('--emit') ?? 'script';
+  if (mode !== 'script' && mode !== 'html') {
+    fail(`decoder needs --emit script or html, not ${mode}`);
+  }
+  const global = parsed.values.get('--global');
+  if (global !== undefined) needIdentifier(global, '--global');
+
+  const text = await decoderScript(
+    entry,
+    global === undefined ? {} : { global },
+  );
+  const content = mode === 'script' ? `${text}\n` : `<script>${text}</script>\n`;
+  const output = parsed.values.get('-o');
+  if (output === undefined) process.stdout.write(content);
+  else writeFileSync(output, content);
 }
 
 function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
@@ -457,6 +630,7 @@ async function main(): Promise<void> {
   if (command === 'pack') await commandPack(args);
   else if (command === 'unpack') await commandUnpack(args);
   else if (command === 'stats') await commandStats(args);
+  else if (command === 'decoder') await commandDecoder(args);
   else if (command === '--help' || command === '-h' || command === undefined) {
     process.stdout.write(usage() + '\n');
   } else fail(`unknown command: ${command}`);
