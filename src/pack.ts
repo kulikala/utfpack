@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { deflateAsync } from '@gfx/zopfli';
 import { encode91 } from './base91.ts';
@@ -156,6 +158,124 @@ export async function decoderScript(
   }
   if (opts.global === undefined || opts.global === 'utfpack') return text;
   return `var ${opts.global}=${text.slice(GLOBAL_PREFIX.length)}`;
+}
+
+export type CdnKind = 'js' | 'mjs';
+
+// 自分で指定する CDN の基底 URL: http(s) で、末尾に / が無く、HTML の属性・JS の文字列・
+// import map の JSON にそのまま入れられる文字だけ（引用符・< > \ & ? # ・空白・非 ASCII は拒否）
+const CDN_URL =
+  /^https?:\/\/[A-Za-z0-9._~%!$()*+,;=:@[\]-][A-Za-z0-9._~%!$()*+,;=:@[\]/-]*$/;
+
+let packageVersion: string | undefined;
+
+function readPackageVersion(): string {
+  if (packageVersion === undefined) {
+    // dist/pack.js からも src/pack.ts からも ../package.json
+    const text = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const version = (JSON.parse(text) as { version?: unknown }).version;
+    if (typeof version !== 'string' || version === '') {
+      throw new TypeError('utfpack: package.json has no version');
+    }
+    packageVersion = version;
+  }
+  return packageVersion;
+}
+
+/**
+ * Resolves a CDN base: `jsdelivr` and `unpkg` become the version-pinned package
+ * root on that CDN; any other value must be an http(s) URL without a trailing
+ * slash. Throws a TypeError otherwise. Passing an already resolved URL returns it.
+ */
+export function cdnBase(base: string, version: string = readPackageVersion()): string {
+  if (typeof base !== 'string') {
+    throw new TypeError(`utfpack: cdn base must be a string`);
+  }
+  if (base === 'jsdelivr') return `https://cdn.jsdelivr.net/npm/utfpack@${version}`;
+  if (base === 'unpkg') return `https://unpkg.com/utfpack@${version}`;
+  if (!CDN_URL.test(base) || base.endsWith('/')) {
+    throw new TypeError(
+      `utfpack: cdn base must be jsdelivr, unpkg or an http(s) URL without a trailing slash: ${base}`,
+    );
+  }
+  return base;
+}
+
+function cdnName(entry: string, kind: CdnKind): string {
+  if (kind !== 'js' && kind !== 'mjs') {
+    throw new TypeError(`utfpack: unknown cdn file kind: ${String(kind)}`);
+  }
+  return `${globalFileOf(entry).slice(0, -3)}.${kind}`;
+}
+
+/** `<base>/dist/cdn/<name>.js` (classic) or `.mjs` (ESM) for an entry. */
+export function cdnUrl(base: string, entry: string, kind: CdnKind): string {
+  return `${cdnBase(base)}/dist/cdn/${cdnName(entry, kind)}`;
+}
+
+let sriTable: Record<string, string> | undefined;
+
+function readSriTable(): Record<string, string> {
+  if (sriTable !== undefined) return sriTable;
+  for (const place of ['./cdn/sri.json', '../dist/cdn/sri.json']) {
+    try {
+      const text = readFileSync(new URL(place, import.meta.url), 'utf8');
+      sriTable = JSON.parse(text) as Record<string, string>;
+      return sriTable;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  throw new TypeError(
+    'utfpack: dist/cdn/sri.json not found (npm run build writes dist/cdn)',
+  );
+}
+
+/** The `sha384-<base64>` integrity value of a CDN file (from dist/cdn/sri.json). */
+export function sri(entry: string, kind: CdnKind): string {
+  const name = cdnName(entry, kind);
+  const value = readSriTable()[name];
+  if (value === undefined) {
+    throw new TypeError(`utfpack: no integrity value for ${name}`);
+  }
+  return value;
+}
+
+/** `<script src integrity crossorigin>` that loads the classic decoder of an entry. */
+export function cdnTag(entry: string, base: string): string {
+  return `<script src="${cdnUrl(base, entry, 'js')}" integrity="${sri(entry, 'js')}" crossorigin="anonymous"></script>\n`;
+}
+
+/**
+ * An import map script: each entry name (`utfpack/lzma`) maps to its .mjs URL,
+ * and `integrity` holds the sha384 of every file.
+ */
+export function cdnImportMap(entries: readonly string[], base: string): string {
+  if (entries.length === 0) throw new TypeError('utfpack: no entries for the import map');
+  const imports: Record<string, string> = {};
+  const integrity: Record<string, string> = {};
+  for (const entry of entries) {
+    if (Object.prototype.hasOwnProperty.call(imports, entry)) {
+      throw new TypeError(`utfpack: duplicate entry: ${entry}`);
+    }
+    const url = cdnUrl(base, entry, 'mjs');
+    imports[entry] = url;
+    integrity[url] = sri(entry, 'mjs');
+  }
+  return `<script type="importmap">${JSON.stringify({ imports, integrity })}</script>\n`;
+}
+
+/**
+ * The CSP source expressions (`'sha256-…'`) of the inline scripts in an html
+ * output, in order. Scripts with attributes (the CDN tag) are not inline.
+ */
+export function cspHashes(html: string): string[] {
+  const hashes: string[] = [];
+  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    const digest = createHash('sha256').update(match[1]!, 'utf8').digest('base64');
+    hashes.push(`'sha256-${digest}'`);
+  }
+  return hashes;
 }
 
 const require = createRequire(import.meta.url);
@@ -380,6 +500,13 @@ export interface EmitOptions {
    * (default true). false leaves the decoder out.
    */
   decoder?: boolean;
+  /**
+   * CDN base (`jsdelivr`, `unpkg` or an http(s) URL). html puts a
+   * `<script src integrity crossorigin>` in place of the inline decoder; module
+   * imports the .mjs on the CDN. script and string are a TypeError (a classic
+   * script cannot load another synchronously).
+   */
+  cdn?: string;
 }
 
 function emitText(
@@ -408,6 +535,29 @@ function checkEmitOptions(
   return { global, sync };
 }
 
+// cdn は html（クラシックの tag）と module（.mjs の import）だけ。CDN のクラシック版の
+// グローバルは utfpack で、復号器を省く指定とは両立しない。
+function checkCdnMode(mode: EmitMode, opts: EmitOptions): void {
+  if (mode !== 'html' && mode !== 'module') {
+    throw new TypeError(
+      `utfpack: cdn needs emit html or module, not ${mode}` +
+        (mode === 'script'
+          ? ' (a classic script cannot load another script synchronously)'
+          : ''),
+    );
+  }
+  if (mode === 'html') {
+    if (opts.decoder === false) {
+      throw new TypeError('utfpack: cdn cannot be combined with decoder: false');
+    }
+    if (opts.global !== undefined && opts.global !== 'utfpack') {
+      throw new TypeError(
+        'utfpack: cdn cannot be combined with a global name (the CDN file defines utfpack)',
+      );
+    }
+  }
+}
+
 async function decoderPrefix(
   entry: string,
   mode: 'script' | 'html',
@@ -430,14 +580,25 @@ export async function emit(
   if (!['module', 'string', 'script', 'html'].includes(mode)) {
     throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
   }
-  if (mode === 'module') return result.module;
+  if (opts.cdn !== undefined) checkCdnMode(mode, opts);
+  if (mode === 'module') {
+    if (opts.cdn === undefined) return result.module;
+    const url = cdnUrl(opts.cdn, result.entry, 'mjs');
+    return `import{unpack}from${JSON.stringify(url)};export default unpack(${JSON.stringify(
+      result.string,
+    )});\n`;
+  }
   if (mode === 'string') return result.string;
   const name = opts.name ?? 'utfpackData';
   checkIdentifier(name, 'name');
   const { global, sync } = checkEmitOptions(result.codec, opts);
   checkNotGlobal(name, global, 'name');
   const decoder =
-    opts.decoder === false ? '' : await decoderPrefix(result.entry, mode, global);
+    opts.cdn !== undefined
+      ? cdnTag(result.entry, opts.cdn)
+      : opts.decoder === false
+        ? ''
+        : await decoderPrefix(result.entry, mode, global);
   return decoder + emitText(result.string, mode, name, global, sync);
 }
 
@@ -538,6 +699,7 @@ export async function emitScenes(
   if (mode !== 'script' && mode !== 'html') {
     throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
   }
+  if (opts.cdn !== undefined) checkCdnMode(mode, opts);
   const { global, sync } = checkEmitOptions(result.codec, opts);
   const names = Object.keys(result.strings);
   for (const name of names) {
@@ -546,7 +708,8 @@ export async function emitScenes(
   }
 
   let out = '';
-  if (opts.decoder !== false) out += await decoderPrefix(result.entry, mode, global);
+  if (opts.cdn !== undefined) out += cdnTag(result.entry, opts.cdn);
+  else if (opts.decoder !== false) out += await decoderPrefix(result.entry, mode, global);
   for (const name of names) {
     out += emitText(result.strings[name]!, mode, name, global, sync);
   }

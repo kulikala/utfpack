@@ -3,8 +3,11 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { DECODER_BYTES, GLOBAL_DECODER_BYTES } from '../src/pack.ts';
 import {
+  cdnMjsEntries,
+  dangerous,
   esmEntries,
   globalEntries,
+  measureCdnFile,
   measureEsm,
   measureGlobalFile,
 } from '../scripts/measure.ts';
@@ -55,4 +58,15 @@ describe('decoder sizes', () => {
     expect(python.d).toEqual(DECODER_BYTES);
     expect(python.g).toEqual(GLOBAL_DECODER_BYTES);
   });
+});
+
+describe('dist/cdn modules', () => {
+  for (const { file, budget } of cdnMjsEntries) {
+    test(`${file}: within ${budget} bytes and free of forbidden sequences`, () => {
+      const m = measureCdnFile(file);
+      expect(m.min, `${file} min`).toBeLessThanOrEqual(budget);
+      const found = dangerous.filter((d) => d.test(m.text)).map((d) => d.label);
+      expect(found, `${file} forbidden sequences`).toEqual([]);
+    });
+  }
 });

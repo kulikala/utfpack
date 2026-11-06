@@ -48,6 +48,22 @@ export const globalEntries: GlobalEntry[] = [
   { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 6300 },
 ];
 
+export interface CdnEntry {
+  entry: string;
+  file: string;
+  budget: number;
+}
+
+// dist/cdn の .mjs（単一ファイルの ESM）
+export const cdnMjsEntries: CdnEntry[] = [
+  { entry: 'utfpack', file: 'utfpack.mjs', budget: 1200 },
+  { entry: 'utfpack/base64', file: 'base64.mjs', budget: 900 },
+  { entry: 'utfpack/dense', file: 'dense.mjs', budget: 3400 },
+  { entry: 'utfpack/lzma', file: 'lzma.mjs', budget: 3900 },
+  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.mjs', budget: 3600 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.mjs', budget: 5900 },
+];
+
 export const dangerous: { label: string; test: (text: string) => boolean }[] = [
   { label: '</script', test: (t) => t.toLowerCase().includes('</script') },
   { label: '<!--', test: (t) => t.includes('<!--') },
@@ -103,5 +119,11 @@ export async function measureEsm(entry: string): Promise<Measured> {
 // グローバル版: dist/global のファイルの大きさ
 export function measureGlobalFile(file: string): Sizes & { text: string } {
   const bytes = readFileSync(`${projectRoot}dist/global/${file}`);
+  return { ...sizesOf(bytes), text: bytes.toString('utf8') };
+}
+
+// CDN 版: dist/cdn のファイルの大きさ
+export function measureCdnFile(file: string): Sizes & { text: string } {
+  const bytes = readFileSync(`${projectRoot}dist/cdn/${file}`);
   return { ...sizesOf(bytes), text: bytes.toString('utf8') };
 }

@@ -24,12 +24,19 @@ import {
   GLOBAL_DECODER_BYTES,
   checkIdentifier,
   checkNotGlobal,
+  cdnBase,
+  cdnImportMap,
+  cdnTag,
+  cdnUrl,
+  cspHashes,
   decoderScript,
   emit,
   emitScenes,
   pack,
   packScenes,
+  sri,
 } from './pack.ts';
+import type { CdnKind } from './pack.ts';
 import type { RealCodec, RealFormat, Served } from './pack.ts';
 import { dense } from './profiles.ts';
 
@@ -54,9 +61,10 @@ type Parsed = {
 function usage(): string {
   return [
     'usage:',
-    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder]',
-    '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--codec …] [--format …] [--served …] [--utf8]',
+    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp]',
+    '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp] [--codec …] [--format …] [--served …] [--utf8]',
     '  utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]',
+    '  utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs]',
     '  utfpack unpack <file> -d <dir> [--entry <name>]',
     '  utfpack stats <paths…> [--base <dir>]',
   ].join('\n');
@@ -287,6 +295,39 @@ function packChoices(
   return { codec, format, served };
 }
 
+// --cdn と --csp の組み合わせを、圧縮の前に検査する。cdn は html と module だけ、
+// 復号器をインラインにしない指定（--no-decoder）や --global とは両立しない。
+// --csp はインラインの script を持つ html だけ。戻り値は解決した --cdn の基底 URL。
+function checkCdnOptions(parsed: Parsed, mode: string): string | undefined {
+  const cdn = parsed.values.get('--cdn');
+  if (cdn !== undefined) {
+    if (mode !== 'html' && mode !== 'module') {
+      fail(
+        `--cdn needs --emit html or module, not ${mode}` +
+          (mode === 'script'
+            ? ' (a classic script cannot load another script synchronously)'
+            : ''),
+      );
+    }
+    if (mode === 'html' && parsed.flags.has('--no-decoder')) {
+      fail('--cdn cannot be combined with --no-decoder');
+    }
+    if (mode === 'html' && parsed.values.has('--global')) {
+      fail('--cdn cannot be combined with --global (the CDN file defines utfpack)');
+    }
+    cdnBase(cdn);
+  }
+  if (parsed.flags.has('--csp') && mode !== 'html') {
+    fail(`--csp needs --emit html, not ${mode}`);
+  }
+  return cdn;
+}
+
+function writeCsp(parsed: Parsed, content: string): void {
+  if (!parsed.flags.has('--csp')) return;
+  for (const hash of cspHashes(content)) process.stderr.write(`${hash}\n`);
+}
+
 async function commandPackScenes(
   parsed: Parsed,
   scenes: string[],
@@ -305,6 +346,7 @@ async function commandPackScenes(
   const { codec, format, served } = packChoices(parsed, true);
   const global = parsed.values.get('--global');
   if (global !== undefined) checkIdentifier(global, '--global');
+  const cdn = checkCdnOptions(parsed, emitValue);
 
   const exclude = output === undefined ? undefined : resolve(output);
   const record: Record<string, Record<string, Uint8Array>> = {};
@@ -340,6 +382,7 @@ async function commandPackScenes(
   const sync = parsed.flags.has('--sync');
   const content = await emitScenes(result, emitValue, {
     ...(global === undefined ? {} : { global }),
+    ...(cdn === undefined ? {} : { cdn }),
     sync,
     decoder: withDecoder,
   });
@@ -349,15 +392,15 @@ async function commandPackScenes(
     writeFileSync(output, content);
   }
 
-  const decoderBytes = withDecoder
-    ? GLOBAL_DECODER_BYTES[result.entry]!.min
-    : 0;
+  const decoderBytes =
+    withDecoder && cdn === undefined ? GLOBAL_DECODER_BYTES[result.entry]!.min : 0;
   const sceneBytes = Object.entries(result.strings)
     .map(([name, string]) => `${name}=${Buffer.byteLength(string, 'utf8')}`)
     .join(' ');
   process.stderr.write(
     `codec=${result.codec} format=${result.format} entry=${result.entry} decoder=${decoderBytes} scenes: ${sceneBytes} output=${Buffer.byteLength(content, 'utf8')}\n`,
   );
+  writeCsp(parsed, content);
 }
 
 async function commandPack(args: string[]): Promise<void> {
@@ -373,8 +416,9 @@ async function commandPack(args: string[]): Promise<void> {
       '--name',
       '--global',
       '--scene',
+      '--cdn',
     ]),
-    new Set(['--utf8', '--string', '--sync', '--no-decoder']),
+    new Set(['--utf8', '--string', '--sync', '--no-decoder', '--csp']),
   );
   const output = parsed.values.get('-o');
   const scenes = parsed.lists.get('--scene');
@@ -400,6 +444,7 @@ async function commandPack(args: string[]): Promise<void> {
     fail('--no-decoder needs --emit script or html');
   }
   const { codec, format, served } = packChoices(parsed, scriptOutput);
+  const cdn = checkCdnOptions(parsed, mode);
 
   // --name と --global は script / html のときだけ使う（そのときだけ検査する）
   const name = parsed.values.get('--name');
@@ -426,6 +471,7 @@ async function commandPack(args: string[]): Promise<void> {
   const content = await emit(result, mode, {
     ...(name === undefined ? {} : { name }),
     ...(global === undefined ? {} : { global }),
+    ...(cdn === undefined ? {} : { cdn }),
     sync: parsed.flags.has('--sync'),
     decoder: !parsed.flags.has('--no-decoder'),
   });
@@ -444,6 +490,50 @@ async function commandPack(args: string[]): Promise<void> {
   process.stderr.write(
     `codec=${result.codec} format=${result.format} entry=${result.entry} output=${Buffer.byteLength(content, 'utf8')} as-is=${asis}\n`,
   );
+  writeCsp(parsed, content);
+}
+
+const CDN_EMITS = new Set(['tag', 'importmap', 'url', 'sri']);
+
+async function commandCdn(args: string[]): Promise<void> {
+  const parsed = parseArgs(
+    args,
+    new Set(['--entry', '--base', '--emit', '--kind']),
+    new Set(),
+  );
+  if (parsed.positional.length > 0) fail('cdn takes no input paths');
+  const entries = parsed.lists.get('--entry');
+  if (entries === undefined) fail('cdn needs --entry <entry>');
+  for (const entry of entries) {
+    if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
+  }
+  const base = parsed.values.get('--base') ?? 'jsdelivr';
+  const mode = parsed.values.get('--emit') ?? 'tag';
+  if (!CDN_EMITS.has(mode)) fail(`unknown cdn emit: ${mode}`);
+  const kind = parsed.values.get('--kind') ?? 'js';
+  if (kind !== 'js' && kind !== 'mjs') fail(`unknown kind: ${kind}`);
+  if (mode !== 'importmap' && entries.length > 1) {
+    fail(`--emit ${mode} takes one --entry`);
+  }
+  if (mode === 'tag' && kind !== 'js') fail('--emit tag is the classic .js file; --kind mjs does not apply');
+  if (mode === 'importmap' && parsed.values.has('--kind')) {
+    fail('--emit importmap always uses the .mjs files; --kind does not apply');
+  }
+  const entry = entries[0]!;
+  switch (mode) {
+    case 'tag':
+      process.stdout.write(cdnTag(entry, base));
+      break;
+    case 'importmap':
+      process.stdout.write(cdnImportMap(entries, base));
+      break;
+    case 'url':
+      process.stdout.write(`${cdnUrl(base, entry, kind as CdnKind)}\n`);
+      break;
+    case 'sri':
+      process.stdout.write(`${sri(entry, kind as CdnKind)}\n`);
+      break;
+  }
 }
 
 async function commandDecoder(args: string[]): Promise<void> {
@@ -643,6 +733,7 @@ async function main(): Promise<void> {
   else if (command === 'unpack') await commandUnpack(args);
   else if (command === 'stats') await commandStats(args);
   else if (command === 'decoder') await commandDecoder(args);
+  else if (command === 'cdn') await commandCdn(args);
   else if (command === '--help' || command === '-h' || command === undefined) {
     process.stdout.write(usage() + '\n');
   } else fail(`unknown command: ${command}`);

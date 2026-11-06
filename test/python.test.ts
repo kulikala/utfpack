@@ -262,11 +262,16 @@ print(json.dumps({'mods': sorted(mods), 'bad': bad, 'newer': newer}))`,
   test('the generated file has no placeholder left and is built from the template', () => {
     const generated = readFileSync(pyFile, 'utf8');
     expect(generated).not.toContain('__DECODERS__');
+    expect(generated).not.toContain('__VERSION__');
     expect(generated.startsWith('#!/usr/bin/env python3\n"""')).toBe(true);
-    const template = readFileSync(
-      join(pyDir, 'utfpack_pack.template.py'),
-      'utf8',
-    );
+    const raw = readFileSync(join(pyDir, 'utfpack_pack.template.py'), 'utf8');
+    expect(raw.split('__VERSION__').length - 1).toBe(1);
+    const packageVersion = (
+      JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+        version: string;
+      }
+    ).version;
+    const template = raw.replace('__VERSION__', JSON.stringify(packageVersion));
     expect(template.split('__DECODERS__').length - 1).toBe(1);
     const [head, tail] = template.split('__DECODERS__');
     expect(generated.startsWith(head!)).toBe(true);

@@ -2,7 +2,9 @@ import { DECODER_BYTES, GLOBAL_DECODER_BYTES } from '../src/pack.ts';
 import {
   dangerous,
   esmEntries as entries,
+  cdnMjsEntries,
   globalEntries,
+  measureCdnFile,
   measureEsm,
   measureGlobalFile,
 } from './measure.ts';
@@ -127,6 +129,36 @@ async function main(): Promise<void> {
   console.log('| File | Found | Result |');
   console.log('|---|---|---|');
   for (const { file, text } of globalTexts) {
+    const found = dangerous.filter((d) => d.test(text)).map((d) => d.label);
+    const clean = found.length === 0;
+    if (!clean) failed = true;
+    console.log(
+      `| ${file} | ${clean ? 'none' : found.join(', ')} | ${clean ? 'PASS' : 'FAIL'} |`,
+    );
+  }
+  console.log();
+
+  console.log('## CDN modules (dist/cdn/*.mjs)');
+  console.log();
+  console.log('| File | Raw bytes | gzip -9 | brotli 11 | Budget | Result |');
+  console.log('|---|---:|---:|---:|---:|---|');
+  const cdnTexts: { file: string; text: string }[] = [];
+  for (const c of cdnMjsEntries) {
+    const m = measureCdnFile(c.file);
+    cdnTexts.push({ file: c.file, text: m.text });
+    const pass = m.min <= c.budget;
+    if (!pass) failed = true;
+    console.log(
+      `| ${c.file} | ${m.min} | ${m.gzip} | ${m.brotli} | ${c.budget} | ${pass ? 'PASS' : 'FAIL'} |`,
+    );
+  }
+  console.log();
+
+  console.log('## CDN modules: forbidden sequences');
+  console.log();
+  console.log('| File | Found | Result |');
+  console.log('|---|---|---|');
+  for (const { file, text } of cdnTexts) {
     const found = dangerous.filter((d) => d.test(text)).map((d) => d.label);
     const clean = found.length === 0;
     if (!clean) failed = true;

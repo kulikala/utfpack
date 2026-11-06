@@ -12,10 +12,17 @@ const entries = [
 ];
 
 const MARK = '__DECODERS__';
+const VERSION_MARK = '__VERSION__';
 const template = readFileSync('python/utfpack_pack.template.py', 'utf8');
-const parts = template.split(MARK);
-if (parts.length !== 2) {
-  console.error(`build-python: ${MARK} must appear exactly once in the template`);
+for (const mark of [MARK, VERSION_MARK]) {
+  if (template.split(mark).length !== 2) {
+    console.error(`build-python: ${mark} must appear exactly once in the template`);
+    process.exit(1);
+  }
+}
+const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
+if (typeof version !== 'string' || version === '') {
+  console.error('build-python: package.json has no version');
   process.exit(1);
 }
 
@@ -30,6 +37,9 @@ const lines = entries.map(([entry, file]) => {
 });
 
 const dict = `{\n${lines.join('\n')}\n}`;
-writeFileSync('python/utfpack_pack.py', parts[0] + dict + parts[1], {
+const output = template
+  .replace(VERSION_MARK, () => JSON.stringify(version))
+  .replace(MARK, () => dict);
+writeFileSync('python/utfpack_pack.py', output, {
   mode: 0o755,
 });
