@@ -4,8 +4,7 @@ import type { ProfileClass } from '../src/profiles.ts';
 import { decodeBytes } from '../src/engine.ts';
 import { unframe } from '../src/frame.ts';
 import { UtfpackError } from '../src/errors.ts';
-import { decode, decodeJSON, decodeText } from '../src/dense.ts';
-import { decodeSync } from '../src/sync.ts';
+import { unpack } from '../src/dense.ts';
 
 function rangeSum(cls: ProfileClass): number {
   let total = 0;
@@ -96,14 +95,7 @@ describe('dense framing', () => {
 });
 
 describe('dense entry validation', () => {
-  test('async entries reject on empty input', async () => {
-    await expect(decode('')).rejects.toBeInstanceOf(Error);
-    await expect(decodeText('')).rejects.toBeInstanceOf(Error);
-    await expect(decodeJSON('')).rejects.toBeInstanceOf(Error);
-  });
-
-  test('decodeSync throws TypeError on empty input', () => {
-    expect(() => decodeSync('')).toThrow(TypeError);
-    expect(() => decodeSync('')).toThrow('utfpack: invalid character');
+  test('unpack rejects empty input', async () => {
+    await expect(unpack('')).rejects.toBeInstanceOf(Error);
   });
 });

@@ -18,13 +18,21 @@
       "types": "./dist/dense.d.ts",
       "default": "./dist/dense.js"
     },
-    "./sync": {
-      "types": "./dist/sync.d.ts",
-      "default": "./dist/sync.js"
+    "./lzma": {
+      "types": "./dist/lzma-entry.d.ts",
+      "default": "./dist/lzma-entry.js"
     },
-    "./encode": {
-      "types": "./dist/encode.d.ts",
-      "default": "./dist/encode.js"
+    "./lzma-base64": {
+      "types": "./dist/lzma-base64.d.ts",
+      "default": "./dist/lzma-base64.js"
+    },
+    "./lzma-dense": {
+      "types": "./dist/lzma-dense.d.ts",
+      "default": "./dist/lzma-dense.js"
+    },
+    "./pack": {
+      "types": "./dist/pack.d.ts",
+      "default": "./dist/pack.js"
     },
     "./package.json": "./package.json"
   },
@@ -57,14 +65,14 @@
     "compression"
   ],
   "dependencies": {
-    "fflate": "^0.8.3"
+    "@gfx/zopfli": "^1.0.15",
+    "fflate": "^0.8.3",
+    "lzma": "^2.3.2"
   },
   "devDependencies": {
-    "@gfx/zopfli": "^1.0.15",
     "@types/node": "^26.6.6",
     "esbuild": "^0.28.2",
     "fast-check": "^4.10.2",
-    "lzma": "^2.3.2",
     "playwright-core": "^1.64.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0"

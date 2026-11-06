@@ -1,0 +1,81 @@
+import { describe, expect, test } from 'vitest';
+import { packContainer } from '../src/container-pack.ts';
+import { unpackContainer } from '../src/container.ts';
+
+const encoder = new TextEncoder();
+
+const binary = new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0x81]);
+const empty = new Uint8Array(0);
+
+describe('container', () => {
+  test('mixed text and binary entries', () => {
+    const entries = [
+      { name: 'readme.txt', data: encoder.encode('こんにちは世界 🙂\n') },
+      { name: 'image.bin', data: binary },
+      { name: 'data/file.txt', data: encoder.encode('a/b/c') },
+      { name: 'empty.txt', data: empty },
+    ];
+    const packed = packContainer(entries);
+    const result = unpackContainer(packed);
+
+    expect(Object.keys(result)).toEqual([
+      'readme.txt',
+      'image.bin',
+      'data/file.txt',
+      'empty.txt',
+    ]);
+    expect(result['readme.txt']).toBe('こんにちは世界 🙂\n');
+    expect(result['image.bin']).toEqual(binary);
+    expect(result['data/file.txt']).toBe('a/b/c');
+    expect(result['empty.txt']).toBe('');
+  });
+
+  test('names may contain Japanese, emoji, and slashes', () => {
+    const names = [
+      '日本語/ファイル.txt',
+      'emoji-🙂-name.bin',
+      'a/b/c/d.json',
+      '../up.txt',
+    ];
+    const entries = names.map((name, i) => ({
+      name,
+      data: encoder.encode(`value ${i}`),
+    }));
+    const result = unpackContainer(packContainer(entries));
+    for (let i = 0; i < names.length; i++) {
+      expect(result[names[i]!]).toBe(`value ${i}`);
+    }
+  });
+
+  test('a binary value is returned as a copy, not a view', () => {
+    const source = new Uint8Array([0xff, 0x00, 0x01]);
+    const packed = packContainer([{ name: 'b', data: source }]);
+    const result = unpackContainer(packed);
+    const value = result['b'];
+    expect(value).toBeInstanceOf(Uint8Array);
+    expect(value).toEqual(source);
+    source[0] = 0x7f;
+    expect(value).toEqual(new Uint8Array([0xff, 0x00, 0x01]));
+  });
+
+  test('200 small files', () => {
+    const entries = Array.from({ length: 200 }, (_, i) => ({
+      name: `file-${i}.txt`,
+      data: encoder.encode(`contents ${i}`),
+    }));
+    const result = unpackContainer(packContainer(entries));
+    expect(Object.keys(result)).toHaveLength(200);
+    for (let i = 0; i < 200; i++) {
+      expect(result[`file-${i}.txt`]).toBe(`contents ${i}`);
+    }
+  });
+
+  test('duplicate names throw TypeError', () => {
+    expect(() =>
+      packContainer([
+        { name: 'same', data: encoder.encode('a') },
+        { name: 'same', data: encoder.encode('b') },
+      ]),
+    ).toThrow(TypeError);
+  });
+});
