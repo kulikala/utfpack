@@ -16,3 +16,8 @@ cp package-lock.json "$out/package-lock.json"
 cp node_modules/esbuild/lib/main.js "$out/esbuild-main.js"
 cp /usr/share/dict/web2 "$out/words.txt"
 rm -r "$tmp"
+# Many small files: package.json, LICENSE and README files under 16 KB from node_modules (sorted).
+rm -rf datasets/many && mkdir -p datasets/many
+find node_modules \( -name package.json -o -iname 'license*' -o -iname 'readme*' \) -type f -size -16k -not -path "*/test/*" | sort | while read -r f; do
+  rel=${f#node_modules/}; mkdir -p "datasets/many/$(dirname "$rel")"; cp "$f" "datasets/many/$rel"
+done
