@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, test } from 'vitest';
-import { decoderScript, pack } from '../src/pack.ts';
+import { RESERVED_NAMES, decoderScript, pack } from '../src/pack.ts';
 import type { RealCodec, RealFormat } from '../src/pack.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'utfpack-cli-'));
@@ -391,16 +391,46 @@ describe('CLI decoder', () => {
 describe('CLI pack output shapes', () => {
   const file = join(source, 'a.txt');
 
-  test('--emit script and html', () => {
+  test('--emit script and html: the decoder comes first, then the data', async () => {
     const script = run(['pack', file, '--emit', 'script', '--codec', 'deflate']);
     expect(script.status, script.stderr).toBe(0);
+    const entry = /entry=(\S+)/.exec(script.stderr)![1]!;
+    const decoder = await decoderScript(entry);
+    expect(script.stdout.startsWith('var utfpack=')).toBe(true);
     expect(script.stdout).toMatch(
-      /^globalThis\.utfpackData=utfpack\.unpack\("[^"\\\n]*"\);\n$/,
+      new RegExp(
+        `^${decoder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\nglobalThis\\.utfpackData=utfpack\\.unpack\\("[^"\\\\\\n]*"\\);\\n$`,
+      ),
     );
 
     const html = run(['pack', file, '--emit', 'html', '--codec', 'deflate']);
     expect(html.status, html.stderr).toBe(0);
+    expect(html.stdout.startsWith('<script>var utfpack=')).toBe(true);
+    const data = script.stdout.slice(decoder.length + 1);
+    expect(html.stdout).toBe(
+      `<script>${decoder}</script>\n<script>${data.slice(0, -1)}</script>\n`,
+    );
+  });
+
+  test('--no-decoder leaves the decoder out of script and html', () => {
+    const script = run([
+      'pack', file, '--emit', 'script', '--codec', 'deflate', '--no-decoder',
+    ]);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stdout).toMatch(
+      /^globalThis\.utfpackData=utfpack\.unpack\("[^"\\\n]*"\);\n$/,
+    );
+    const html = run([
+      'pack', file, '--emit', 'html', '--codec', 'deflate', '--no-decoder',
+    ]);
+    expect(html.status, html.stderr).toBe(0);
     expect(html.stdout).toBe(`<script>${script.stdout.slice(0, -1)}</script>\n`);
+
+    for (const emit of ['module', 'string']) {
+      const bad = run(['pack', file, '--emit', emit, '--no-decoder']);
+      expect(bad.status, emit).toBe(1);
+      expect(bad.stderr).toMatch(/^utfpack: --no-decoder needs --emit script or html/);
+    }
   });
 
   test('--name and --global', () => {
@@ -417,10 +447,46 @@ describe('CLI pack output shapes', () => {
       'up',
     ]);
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.startsWith('globalThis.doc=up.unpack("')).toBe(true);
+    expect(result.stdout.startsWith('var up=')).toBe(true);
+    expect(result.stdout).toContain('\nglobalThis.doc=up.unpack("');
     for (const flag of ['--name', '--global']) {
       const bad = run(['pack', file, '--emit', 'script', flag, '1x']);
       expect(bad.status, flag).toBe(1);
+      expect(bad.stderr).toBe(`utfpack: ${flag} is not a JS identifier: 1x\n`);
+    }
+  });
+
+  test('reserved names, and a name equal to --global, exit 1 naming the identifier', () => {
+    // one name of each class (the library tests walk the whole list)
+    for (const bad of ['class', 'await', 'location', 'globalThis', '__proto__', 'eval']) {
+      expect(RESERVED_NAMES).toContain(bad);
+      for (const flag of ['--name', '--global']) {
+        const result = run(['pack', file, '--emit', 'script', flag, bad]);
+        expect(result.status, `${flag} ${bad}`).toBe(1);
+        expect(result.stderr).toBe(`utfpack: ${flag} is a reserved name: ${bad}\n`);
+      }
+      const decoder = run(['decoder', '--entry', 'utfpack', '--global', bad]);
+      expect(decoder.status, `decoder --global ${bad}`).toBe(1);
+      expect(decoder.stderr).toBe(`utfpack: --global is a reserved name: ${bad}\n`);
+    }
+    const same = run(['pack', file, '--emit', 'html', '--name', 'utfpack']);
+    expect(same.status).toBe(1);
+    expect(same.stderr).toBe(
+      'utfpack: --name is the same as the decoder global name: utfpack\n',
+    );
+    const sameCustom = run([
+      'pack', file, '--emit', 'html', '--name', 'x', '--global', 'x',
+    ]);
+    expect(sameCustom.status).toBe(1);
+    expect(sameCustom.stderr).toContain('same as the decoder global name: x');
+  });
+
+  test('--name and --global are checked only when they are used', () => {
+    for (const emit of ['module', 'string']) {
+      const result = run([
+        'pack', file, '--emit', emit, '--name', 'class', '--global', '1x', '--codec', 'deflate',
+      ]);
+      expect(result.status, `${emit}: ${result.stderr}`).toBe(0);
     }
   });
 
@@ -444,7 +510,27 @@ describe('CLI pack output shapes', () => {
 
     const bad = run(['pack', file, '--emit', 'script', '--codec', 'deflate', '--sync']);
     expect(bad.status).toBe(1);
-    expect(bad.stderr).toMatch(/^utfpack: /);
+    expect(bad.stderr).toBe('utfpack: --sync needs the lzma codec\n');
+  });
+
+  test('--sync narrows auto to lzma for script and html only', () => {
+    const script = run(['pack', file, '--emit', 'script', '--sync']);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stderr).toMatch(/codec=lzma /);
+    // module and string do not use sync: a small input stays deflate
+    for (const emit of ['module', 'string']) {
+      const result = run(['pack', file, '--emit', emit, '--sync']);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr, emit).toMatch(/codec=deflate /);
+    }
+  });
+
+  test('--sync with deflate is refused before any file is read', () => {
+    const result = run([
+      'pack', join(root, 'missing'), '--emit', 'html', '--codec', 'deflate', '--sync',
+    ]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('utfpack: --sync needs the lzma codec\n');
   });
 
   test('unknown --emit exits with code 1', () => {
@@ -526,8 +612,43 @@ describe('CLI pack scenes', () => {
     }
   });
 
-  test('--no-decoder without --scene exits with code 1', () => {
+  test('--no-decoder without --emit script or html exits with code 1', () => {
     const result = run(['pack', join(source, 'a.txt'), '--no-decoder']);
     expect(result.status).toBe(1);
+  });
+
+  test('a scene named like a reserved word or like --global exits with code 1', () => {
+    for (const bad of ['utfpack', 'class', '__proto__', 'location', 'globalThis']) {
+      const result = run(['pack', '--scene', `${bad}=${source}`, '--scene', `b=${source}`]);
+      expect(result.status, bad).toBe(1);
+      expect(result.stderr, bad).toMatch(
+        new RegExp(`^utfpack: scene name is (a reserved name|the same as the decoder global name): ${bad}\n$`),
+      );
+    }
+    const ok = run([
+      'pack', '--scene', `utfpack=${source}`, '--scene', `b=${source}`,
+      '--global', 'dec', '--codec', 'deflate',
+    ]);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stdout).toContain('<script>globalThis.utfpack=dec.unpack("');
+    const sameGlobal = run([
+      'pack', '--scene', `g=${source}`, '--scene', `b=${source}`, '--global', 'g',
+    ]);
+    expect(sameGlobal.status).toBe(1);
+    expect(sameGlobal.stderr).toContain('same as the decoder global name: g');
+  });
+
+  test('an empty scene exits with code 1', () => {
+    const empty = join(root, 'empty-scene');
+    mkdirSync(empty, { recursive: true });
+    const result = run(['pack', '--scene', `a=${source}`, '--scene', `b=${empty}`]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('utfpack: empty scene: b\n');
+  });
+
+  test('--sync with deflate exits with code 1 before packing', () => {
+    const result = run([...['pack'], ...sceneArgs, '--codec', 'deflate', '--sync']);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('utfpack: --sync needs the lzma codec\n');
   });
 });

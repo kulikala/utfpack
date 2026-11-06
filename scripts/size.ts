@@ -1,91 +1,12 @@
-import { build } from 'esbuild';
-import { constants, brotliCompressSync, gzipSync } from 'node:zlib';
-import { readFileSync } from 'node:fs';
 import { DECODER_BYTES, GLOBAL_DECODER_BYTES } from '../src/pack.ts';
-
-interface Entry {
-  entry: string;
-  label: string;
-  deflate: boolean;
-  budget: number;
-}
-
-interface Measured {
-  raw: number;
-  gzip: number;
-  brotli: number;
-  inputs: Record<string, { bytesInOutput: number }>;
-}
-
-const entries: Entry[] = [
-  { entry: 'utfpack', label: 'deflate + base91', deflate: true, budget: 1100 },
-  { entry: 'utfpack/base64', label: 'deflate + base64', deflate: true, budget: 800 },
-  { entry: 'utfpack/dense', label: 'deflate + dense', deflate: true, budget: 3300 },
-  { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3600 },
-  { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3300 },
-  { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 5800 },
-];
-
-interface GlobalEntry {
-  entry: string;
-  file: string;
-  budget: number;
-}
-
-const globalEntries: GlobalEntry[] = [
-  { entry: 'utfpack', file: 'utfpack.js', budget: 1300 },
-  { entry: 'utfpack/base64', file: 'base64.js', budget: 1000 },
-  { entry: 'utfpack/dense', file: 'dense.js', budget: 3600 },
-  { entry: 'utfpack/lzma', file: 'lzma.js', budget: 4300 },
-  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.js', budget: 4000 },
-  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 6300 },
-];
-
-const dangerous: { label: string; test: (text: string) => boolean }[] = [
-  { label: '</script', test: (t) => t.toLowerCase().includes('</script') },
-  { label: '<!--', test: (t) => t.includes('<!--') },
-  { label: '<script', test: (t) => t.toLowerCase().includes('<script') },
-  { label: 'NUL', test: (t) => t.includes('\u0000') },
-  { label: 'CR', test: (t) => t.includes('\r') },
-  { label: 'U+2028', test: (t) => t.includes('\u2028') },
-  { label: 'U+2029', test: (t) => t.includes('\u2029') },
-  { label: 'eval(', test: (t) => t.includes('eval(') },
-  { label: 'new Function', test: (t) => /new\s+Function/.test(t) },
-];
-
-async function measure(entry: string): Promise<Measured> {
-  const result = await build({
-    stdin: {
-      contents: `import{unpack}from"${entry}";export{unpack};`,
-      resolveDir: process.cwd(),
-      sourcefile: 'entry.js',
-      loader: 'js',
-    },
-    bundle: true,
-    minify: true,
-    format: 'esm',
-    platform: 'browser',
-    write: false,
-    metafile: true,
-    logLevel: 'silent',
-  });
-
-  const output = result.outputFiles?.[0];
-  if (output === undefined) throw new Error('esbuild produced no output');
-  const bytes = Buffer.from(output.contents);
-  const metafile = result.metafile;
-  if (metafile === undefined) throw new Error('esbuild produced no metafile');
-  const outputMeta = Object.values(metafile.outputs)[0];
-
-  return {
-    raw: bytes.length,
-    gzip: gzipSync(bytes, { level: 9 }).length,
-    brotli: brotliCompressSync(bytes, {
-      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-    }).length,
-    inputs: outputMeta?.inputs ?? {},
-  };
-}
+import {
+  dangerous,
+  esmEntries as entries,
+  globalEntries,
+  measureEsm,
+  measureGlobalFile,
+} from './measure.ts';
+import type { Measured } from './measure.ts';
 
 function matching(
   inputs: Record<string, { bytesInOutput: number }>,
@@ -98,7 +19,7 @@ function matching(
 
 async function main(): Promise<void> {
   const measured: Measured[] = [];
-  for (const entry of entries) measured.push(await measure(entry.entry));
+  for (const entry of entries) measured.push(await measureEsm(entry.entry));
 
   let failed = false;
 
@@ -109,10 +30,10 @@ async function main(): Promise<void> {
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const m = measured[i]!;
-    const pass = m.raw <= entry.budget;
+    const pass = m.min <= entry.budget;
     if (!pass) failed = true;
     console.log(
-      `| ${entry.entry} | ${entry.label} | ${m.raw} | ${m.gzip} | ${m.brotli} | ${entry.budget} | ${
+      `| ${entry.entry} | ${entry.label} | ${m.min} | ${m.gzip} | ${m.brotli} | ${entry.budget} | ${
         pass ? 'PASS' : 'FAIL'
       } |`,
     );
@@ -127,7 +48,7 @@ async function main(): Promise<void> {
     const entry = entries[i]!;
     const m = measured[i]!;
     const constant = DECODER_BYTES[entry.entry];
-    const actual = { min: m.raw, gzip: m.gzip, brotli: m.brotli };
+    const actual = { min: m.min, gzip: m.gzip, brotli: m.brotli };
     for (const metric of ['min', 'gzip', 'brotli'] as const) {
       const expected = constant?.[metric];
       const pass = expected === actual[metric];
@@ -159,15 +80,13 @@ async function main(): Promise<void> {
   console.log('|---|---|---:|---:|---|');
   const globalTexts: { file: string; text: string }[] = [];
   for (const g of globalEntries) {
-    const bytes = readFileSync(new URL(`../dist/global/${g.file}`, import.meta.url));
-    const text = bytes.toString('utf8');
+    const measuredFile = measureGlobalFile(g.file);
+    const text = measuredFile.text;
     globalTexts.push({ file: g.file, text });
     const actual = {
-      min: bytes.length,
-      gzip: gzipSync(bytes, { level: 9 }).length,
-      brotli: brotliCompressSync(bytes, {
-        params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-      }).length,
+      min: measuredFile.min,
+      gzip: measuredFile.gzip,
+      brotli: measuredFile.brotli,
     };
     const budgetPass = actual.min <= g.budget;
     if (!budgetPass) failed = true;

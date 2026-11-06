@@ -18,6 +18,12 @@ export interface PackOptions {
   format?: Format;
   served?: Served;
   utf8?: boolean;
+  /**
+   * How the result will be emitted. 'script' and 'html' choose among the
+   * candidates with GLOBAL_DECODER_BYTES (the decoder that goes into the
+   * page); 'module' (default) and 'string' use DECODER_BYTES.
+   */
+  emit?: EmitMode;
 }
 
 export interface PackResult {
@@ -65,9 +71,54 @@ const GLOBAL_PREFIX = 'var utfpack=';
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
-function checkIdentifier(value: string, label: string): void {
-  if (!IDENTIFIER.test(value)) {
+/**
+ * Names that are valid JS identifiers but not usable as `--name`, a scene name
+ * or `--global`: reserved words, strict-mode reserved words, window properties
+ * that a plain assignment would overwrite or trigger, and a few special names.
+ */
+export const RESERVED_NAMES: readonly string[] = [
+  // ECMAScript reserved words
+  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false',
+  'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new',
+  'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try',
+  'typeof', 'var', 'void', 'while', 'with', 'yield',
+  // strict-mode reserved words and contextual keywords
+  'let', 'static', 'implements', 'interface', 'package', 'private',
+  'protected', 'public', 'await',
+  // window properties
+  'globalThis', 'window', 'self', 'top', 'parent', 'frames', 'opener',
+  'document', 'location', 'name', 'history', 'navigator', 'screen', 'origin',
+  'closed', 'length', 'status', 'frameElement', 'customElements',
+  'localStorage', 'sessionStorage', 'indexedDB', 'crypto', 'performance',
+  'caches',
+  // global values and special names
+  'undefined', 'NaN', 'Infinity', 'eval', 'arguments', '__proto__',
+  'constructor', 'prototype', 'hasOwnProperty', 'toString', 'valueOf',
+];
+
+const RESERVED = new Set(RESERVED_NAMES);
+
+/** Throws unless `value` is an ASCII JS identifier that is not in RESERVED_NAMES. */
+export function checkIdentifier(value: string, label: string): void {
+  if (typeof value !== 'string' || !IDENTIFIER.test(value)) {
     throw new TypeError(`utfpack: ${label} is not a JS identifier: ${value}`);
+  }
+  if (RESERVED.has(value)) {
+    throw new TypeError(`utfpack: ${label} is a reserved name: ${value}`);
+  }
+}
+
+/** Throws when a data name (`--name` or a scene name) equals the decoder's global name. */
+export function checkNotGlobal(
+  value: string,
+  global: string,
+  label: string,
+): void {
+  if (value === global) {
+    throw new TypeError(
+      `utfpack: ${label} is the same as the decoder global name: ${value}`,
+    );
   }
 }
 
@@ -79,23 +130,27 @@ export function globalFileOf(entry: string): string {
   return file;
 }
 
+async function readGlobalFile(file: string): Promise<string> {
+  // dist/ から動かすと ./global、src/ から直接動かす（テスト・scripts）と ../dist/global
+  for (const place of [`./global/${file}`, `../dist/global/${file}`]) {
+    try {
+      return await readFile(new URL(place, import.meta.url), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  throw new TypeError(
+    `utfpack: global decoder not found: ${file} (npm run build writes dist/global)`,
+  );
+}
+
 export async function decoderScript(
   entry: string,
   opts: { global?: string } = {},
 ): Promise<string> {
   const file = globalFileOf(entry);
   if (opts.global !== undefined) checkIdentifier(opts.global, 'global');
-  let text: string;
-  try {
-    text = await readFile(new URL(`./global/${file}`, import.meta.url), 'utf8');
-  } catch (error) {
-    // src/ から直接動かしたとき（テスト・scripts）は dist/global を読む
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    text = await readFile(
-      new URL(`../dist/global/${file}`, import.meta.url),
-      'utf8',
-    );
-  }
+  const text = await readGlobalFile(file);
   if (!text.startsWith(GLOBAL_PREFIX)) {
     throw new TypeError(`utfpack: ${file} does not start with ${GLOBAL_PREFIX}`);
   }
@@ -141,9 +196,17 @@ function compressedBytes(data: Uint8Array, served: Served): number {
   }).length;
 }
 
-export function estimate(s: string, entry: string, served: Served): number {
+export function estimate(
+  s: string,
+  entry: string,
+  served: Served,
+  decoders: Record<
+    string,
+    { min: number; gzip: number; brotli: number }
+  > = DECODER_BYTES,
+): number {
   const bytes = new TextEncoder().encode(s);
-  const decoder = DECODER_BYTES[entry]!;
+  const decoder = decoders[entry]!;
   if (served === 'none') return bytes.length + decoder.min;
   if (served === 'gzip') return compressedBytes(bytes, 'gzip') + decoder.gzip;
   return compressedBytes(bytes, 'brotli') + decoder.brotli;
@@ -173,15 +236,23 @@ async function compressData(
   return compressLzma(data);
 }
 
+function isWellFormed(s: string): boolean {
+  return (s as string & { isWellFormed(): boolean }).isWellFormed();
+}
+
 function prepareEntries(
   files: Record<string, string | Uint8Array>,
 ): { name: string; data: Uint8Array }[] {
   return Object.entries(files).map(([name, data]) => {
-    const wellFormed = name as string & { isWellFormed(): boolean };
-    if (!wellFormed.isWellFormed()) {
+    if (!isWellFormed(name)) {
       throw new TypeError(`utfpack: malformed file name: ${name}`);
     }
     if (typeof data === 'string') {
+      if (!isWellFormed(data)) {
+        throw new TypeError(
+          `utfpack: malformed file data (lone surrogate): ${name}`,
+        );
+      }
       return { name, data: new TextEncoder().encode(data) };
     }
     if (!(data instanceof Uint8Array)) {
@@ -210,6 +281,12 @@ function validateOptions(opts: PackOptions): void {
   ) {
     throw new TypeError(`utfpack: unknown served: ${String(opts.served)}`);
   }
+  if (
+    opts.emit !== undefined &&
+    !['module', 'string', 'script', 'html'].includes(opts.emit)
+  ) {
+    throw new TypeError(`utfpack: unknown emit mode: ${String(opts.emit)}`);
+  }
 }
 
 export async function pack(
@@ -221,6 +298,10 @@ export async function pack(
   const container = packContainer(prepareEntries(files));
 
   const served = opts.served ?? 'none';
+  const decoders =
+    opts.emit === 'script' || opts.emit === 'html'
+      ? GLOBAL_DECODER_BYTES
+      : DECODER_BYTES;
   const codecOpt: RealCodec[] =
     opts.codec === undefined || opts.codec === 'auto'
       ? ['deflate', 'lzma']
@@ -261,7 +342,7 @@ export async function pack(
       if (format === 'dense' && !allowDense) continue;
       const entry = entryOf(codec, format);
       const string = encodeFormat(data, format);
-      const size = estimate(string, entry, served);
+      const size = estimate(string, entry, served, decoders);
       if (best === undefined || size < best.size) {
         best = { codec, format, entry, string, size };
       }
@@ -288,14 +369,21 @@ export async function pack(
 export type EmitMode = 'module' | 'string' | 'script' | 'html';
 
 export interface EmitOptions {
+  /** global variable that receives the data (script and html; default utfpackData) */
   name?: string;
+  /** global name of the decoder (script and html; default utfpack) */
   global?: string;
+  /** call unpackSync instead of unpack (script and html; lzma only) */
   sync?: boolean;
+  /**
+   * script and html: put the global decoder in front of the data script
+   * (default true). false leaves the decoder out.
+   */
+  decoder?: boolean;
 }
 
 function emitText(
   string: string,
-  codec: RealCodec,
   mode: 'script' | 'html',
   name: string,
   global: string,
@@ -310,30 +398,47 @@ function emitText(
 function checkEmitOptions(
   codec: RealCodec,
   opts: EmitOptions,
-): { name: string; global: string; sync: boolean } {
-  const name = opts.name ?? 'utfpackData';
+): { global: string; sync: boolean } {
   const global = opts.global ?? 'utfpack';
-  checkIdentifier(name, 'name');
   checkIdentifier(global, 'global');
   const sync = opts.sync === true;
   if (sync && codec !== 'lzma') {
     throw new TypeError('utfpack: sync needs the lzma codec');
   }
-  return { name, global, sync };
+  return { global, sync };
 }
 
-export function emit(
+async function decoderPrefix(
+  entry: string,
+  mode: 'script' | 'html',
+  global: string,
+): Promise<string> {
+  const decoder = await decoderScript(entry, { global });
+  return mode === 'script' ? `${decoder}\n` : `<script>${decoder}</script>\n`;
+}
+
+/**
+ * Renders a pack() result. 'module' and 'string' return the result as is.
+ * 'script' and 'html' return the global decoder followed by the data script
+ * (`opts.decoder: false` leaves the decoder out).
+ */
+export async function emit(
   result: PackResult,
   mode: EmitMode,
   opts: EmitOptions = {},
-): string {
+): Promise<string> {
   if (!['module', 'string', 'script', 'html'].includes(mode)) {
     throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
   }
-  const { name, global, sync } = checkEmitOptions(result.codec, opts);
   if (mode === 'module') return result.module;
   if (mode === 'string') return result.string;
-  return emitText(result.string, result.codec, mode, name, global, sync);
+  const name = opts.name ?? 'utfpackData';
+  checkIdentifier(name, 'name');
+  const { global, sync } = checkEmitOptions(result.codec, opts);
+  checkNotGlobal(name, global, 'name');
+  const decoder =
+    opts.decoder === false ? '' : await decoderPrefix(result.entry, mode, global);
+  return decoder + emitText(result.string, mode, name, global, sync);
 }
 
 export interface SceneResult {
@@ -360,6 +465,11 @@ export async function packScenes(
 
   const names = Object.keys(scenes);
   if (names.length === 0) throw new TypeError('utfpack: no scenes');
+  for (const name of names) {
+    if (Object.keys(scenes[name]!).length === 0) {
+      throw new TypeError(`utfpack: empty scene: ${name}`);
+    }
+  }
   const containers = names.map((name) =>
     packContainer(prepareEntries(scenes[name]!)),
   );
@@ -423,22 +533,22 @@ export async function packScenes(
 export async function emitScenes(
   result: SceneResult,
   mode: 'script' | 'html',
-  opts: EmitOptions & { decoder?: boolean } = {},
+  opts: EmitOptions = {},
 ): Promise<string> {
   if (mode !== 'script' && mode !== 'html') {
     throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
   }
   const { global, sync } = checkEmitOptions(result.codec, opts);
   const names = Object.keys(result.strings);
-  for (const name of names) checkIdentifier(name, 'scene name');
+  for (const name of names) {
+    checkIdentifier(name, 'scene name');
+    checkNotGlobal(name, global, 'scene name');
+  }
 
   let out = '';
-  if (opts.decoder !== false) {
-    const decoder = await decoderScript(result.entry, { global });
-    out += mode === 'script' ? `${decoder}\n` : `<script>${decoder}</script>\n`;
-  }
+  if (opts.decoder !== false) out += await decoderPrefix(result.entry, mode, global);
   for (const name of names) {
-    out += emitText(result.strings[name]!, result.codec, mode, name, global, sync);
+    out += emitText(result.strings[name]!, mode, name, global, sync);
   }
   return out;
 }

@@ -22,6 +22,8 @@ import { lzmaDecode } from './lzma.ts';
 import {
   DECODER_BYTES,
   GLOBAL_DECODER_BYTES,
+  checkIdentifier,
+  checkNotGlobal,
   decoderScript,
   emit,
   emitScenes,
@@ -52,7 +54,7 @@ type Parsed = {
 function usage(): string {
   return [
     'usage:',
-    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync]',
+    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder]',
     '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--codec …] [--format …] [--served …] [--utf8]',
     '  utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]',
     '  utfpack unpack <file> -d <dir> [--entry <name>]',
@@ -262,10 +264,27 @@ function asisSource(files: Collected[]): string | undefined {
   return `export default ${JSON.stringify(texts)};`;
 }
 
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-
-function needIdentifier(value: string, label: string): void {
-  if (!IDENTIFIER.test(value)) fail(`${label} is not a JS identifier: ${value}`);
+// --codec・--format・--served を検査して返す。--sync は LZMA の入口にしかないので、
+// script / html（scriptOutput）で codec の指定が無ければ LZMA に絞り、deflate との組み合わせは
+// 圧縮の前に断る。module / string では --sync は使われない。
+function packChoices(
+  parsed: Parsed,
+  scriptOutput: boolean,
+): { codec: RealCodec | 'auto'; format: RealFormat | 'auto'; served: Served } {
+  const sync = scriptOutput && parsed.flags.has('--sync');
+  const codec = (parsed.values.get('--codec') ??
+    (sync ? 'lzma' : 'auto')) as RealCodec | 'auto';
+  const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
+  const served = (parsed.values.get('--served') ?? 'none') as Served;
+  if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
+  if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
+    fail(`unknown format: ${format}`);
+  }
+  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
+  if (sync && codec !== 'lzma' && codec !== 'auto') {
+    fail('--sync needs the lzma codec');
+  }
+  return { codec, format, served };
 }
 
 async function commandPackScenes(
@@ -283,18 +302,9 @@ async function commandPackScenes(
   if (emitValue !== 'script' && emitValue !== 'html') {
     fail(`--scene needs --emit script or html, not ${emitValue}`);
   }
-  // --sync は LZMA の入口にしかないので、codec の指定が無ければ LZMA に絞る
-  const codec = (parsed.values.get('--codec') ??
-    (parsed.flags.has('--sync') ? 'lzma' : 'auto')) as RealCodec | 'auto';
-  const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
-  const served = (parsed.values.get('--served') ?? 'none') as Served;
-  if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
-  if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
-    fail(`unknown format: ${format}`);
-  }
-  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
+  const { codec, format, served } = packChoices(parsed, true);
   const global = parsed.values.get('--global');
-  if (global !== undefined) needIdentifier(global, '--global');
+  if (global !== undefined) checkIdentifier(global, '--global');
 
   const exclude = output === undefined ? undefined : resolve(output);
   const record: Record<string, Record<string, Uint8Array>> = {};
@@ -303,7 +313,8 @@ async function commandPackScenes(
     if (eq <= 0) fail(`--scene needs <name>=<path>: ${spec}`);
     const name = spec.slice(0, eq);
     const path = spec.slice(eq + 1);
-    needIdentifier(name, 'scene name');
+    checkIdentifier(name, 'scene name');
+    checkNotGlobal(name, global ?? 'utfpack', 'scene name');
     if (Object.prototype.hasOwnProperty.call(record, name)) {
       fail(`duplicate scene name: ${name}`);
     }
@@ -323,6 +334,7 @@ async function commandPackScenes(
     format,
     served,
     utf8: parsed.flags.has('--utf8'),
+    emit: emitValue,
   });
   const withDecoder = !parsed.flags.has('--no-decoder');
   const sync = parsed.flags.has('--sync');
@@ -370,18 +382,6 @@ async function commandPack(args: string[]): Promise<void> {
     await commandPackScenes(parsed, scenes, output);
     return;
   }
-  if (parsed.flags.has('--no-decoder')) fail('--no-decoder needs --scene');
-
-  // --sync は LZMA の入口にしかないので、codec の指定が無ければ LZMA に絞る
-  const codec = (parsed.values.get('--codec') ??
-    (parsed.flags.has('--sync') ? 'lzma' : 'auto')) as RealCodec | 'auto';
-  const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
-  const served = (parsed.values.get('--served') ?? 'none') as Served;
-  if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
-  if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
-    fail(`unknown format: ${format}`);
-  }
-  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
 
   const emitOption = parsed.values.get('--emit');
   if (emitOption !== undefined && !EMIT_MODES.has(emitOption)) {
@@ -395,10 +395,20 @@ async function commandPack(args: string[]): Promise<void> {
     | 'string'
     | 'script'
     | 'html';
+  const scriptOutput = mode === 'script' || mode === 'html';
+  if (parsed.flags.has('--no-decoder') && !scriptOutput) {
+    fail('--no-decoder needs --emit script or html');
+  }
+  const { codec, format, served } = packChoices(parsed, scriptOutput);
+
+  // --name と --global は script / html のときだけ使う（そのときだけ検査する）
   const name = parsed.values.get('--name');
   const global = parsed.values.get('--global');
-  if (name !== undefined) needIdentifier(name, '--name');
-  if (global !== undefined) needIdentifier(global, '--global');
+  if (scriptOutput) {
+    checkIdentifier(name ?? 'utfpackData', '--name');
+    checkIdentifier(global ?? 'utfpack', '--global');
+    checkNotGlobal(name ?? 'utfpackData', global ?? 'utfpack', '--name');
+  }
 
   const files = collect(
     parsed.positional,
@@ -410,12 +420,14 @@ async function commandPack(args: string[]): Promise<void> {
     format,
     served,
     utf8: parsed.flags.has('--utf8'),
+    emit: mode,
   });
 
-  const content = emit(result, mode, {
+  const content = await emit(result, mode, {
     ...(name === undefined ? {} : { name }),
     ...(global === undefined ? {} : { global }),
     sync: parsed.flags.has('--sync'),
+    decoder: !parsed.flags.has('--no-decoder'),
   });
   if (output === undefined) {
     process.stdout.write(content);
@@ -449,7 +461,7 @@ async function commandDecoder(args: string[]): Promise<void> {
     fail(`decoder needs --emit script or html, not ${mode}`);
   }
   const global = parsed.values.get('--global');
-  if (global !== undefined) needIdentifier(global, '--global');
+  if (global !== undefined) checkIdentifier(global, '--global');
 
   const text = await decoderScript(
     entry,
@@ -638,6 +650,6 @@ async function main(): Promise<void> {
 
 main().catch((error: unknown) => {
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`utfpack: ${message.replace(/^utfpack: /, '')}\n`);
+  process.stderr.write(`utfpack: ${message.replace(/^(utfpack: )+/, '')}\n`);
   process.exitCode = 1;
 });

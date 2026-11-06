@@ -19,6 +19,7 @@ import { dense } from '../src/profiles.ts';
 import {
   DECODER_BYTES,
   GLOBAL_DECODER_BYTES,
+  RESERVED_NAMES,
   decoderScript,
   emit,
   emitScenes,
@@ -363,10 +364,15 @@ describe('python: constants and embedded decoders match Node', () => {
     }
   });
 
+  test('the reserved-name list equals the Node list', () => {
+    const out = py(`print(json.dumps(list(u._RESERVED_NAMES)))`);
+    expect(out).toEqual([...RESERVED_NAMES]);
+  });
+
   test('decoder_script rejects unknown entries and bad globals', () => {
     const out = py(
       `res = []
-for args in [('utfpack/nope',), ('utfpack', 'a-b'), ('utfpack', ''), ('utfpack', '1a')]:
+for args in [('utfpack/nope',), ('utfpack', 'a-b'), ('utfpack', ''), ('utfpack', '1a'), ('utfpack', 'class'), ('utfpack', 'location'), ('utfpack', '__proto__')]:
     try:
         u.decoder_script(*args)
         res.append('no error')
@@ -499,10 +505,38 @@ attempt(lambda: u.pack({'a.txt': b'x'}, format='base85'))
 attempt(lambda: u.pack({'a.txt': b'x'}, served='br'))
 attempt(lambda: u.pack({'a.txt': 1}))
 attempt(lambda: u.pack_scenes({}))
+attempt(lambda: u.pack_scenes({'a': {'a.txt': b'x'}, 'b': {}}))
+attempt(lambda: u.pack({'a.txt': b'x'}, emit='xml'))
 print(json.dumps(res))`,
     );
     for (const message of out as string[]) {
       expect(message).toMatch(/^utfpack: /);
+    }
+    expect(out).toContain('utfpack: empty scene: b');
+    expect(out).toContain('utfpack: malformed file data (lone surrogate): a.txt');
+  });
+
+  test('emit selects by GLOBAL_DECODER_BYTES for script and html', () => {
+    const out = py(
+      `import itertools
+files = {'a.txt': 'x' * 3000}
+res = {}
+for mode in ('module', 'script', 'html'):
+    for served in ('none', 'gzip'):
+        table = u.GLOBAL_DECODER_BYTES if mode != 'module' else u.DECODER_BYTES
+        best = None
+        for c in ('deflate', 'lzma'):
+            for f in ('base91', 'base64', 'dense'):
+                r = u.pack(files, codec=c, format=f, served=served, utf8=True)
+                size = u._string_cost(r['string'], served) + table[r['entry']]['min' if served == 'none' else served]
+                if best is None or size < best[0]:
+                    best = (size, r['entry'])
+        auto = u.pack(files, served=served, utf8=True, emit=mode)
+        res[mode + '/' + served] = [auto['entry'], best[1]]
+print(json.dumps(res))`,
+    );
+    for (const [label, [chosen, wanted]] of Object.entries(out as Record<string, string[]>)) {
+      expect(chosen, label).toBe(wanted);
     }
   });
 });
@@ -526,13 +560,14 @@ describe('python: emit equals the Node emit character by character', () => {
     };
   }
 
-  test('module, string, script and html', () => {
+  test('module, string, script and html', async () => {
     type Case = {
       result: PackResult;
       mode: string;
       name?: string;
       global?: string;
       sync?: boolean;
+      decoder?: boolean;
     };
     const cases: Case[] = [];
     for (const codec of ['deflate', 'lzma'] as const) {
@@ -546,12 +581,27 @@ describe('python: emit equals the Node emit character by character', () => {
             global: 'up$1',
           });
           cases.push({ result: fake(codec, string), mode, sync: true });
+          cases.push({ result: fake(codec, string), mode, decoder: false });
+          cases.push({
+            result: fake(codec, string),
+            mode,
+            name: 'doc',
+            global: 'up$1',
+            sync: true,
+            decoder: false,
+          });
+          cases.push({ result: fake(codec, string), mode, name: 'utfpack' });
+          cases.push({ result: fake(codec, string), mode, name: 'x', global: 'x' });
           for (const bad of ['', '1a', 'a-b', 'a b', 'a.b', 'a;b', 'a"b', '日本']) {
             cases.push({ result: fake(codec, string), mode, name: bad });
             cases.push({ result: fake(codec, string), mode, global: bad });
           }
         }
       }
+    }
+    for (const bad of RESERVED_NAMES) {
+      cases.push({ result: fake('deflate', strings[0]!), mode: 'script', name: bad });
+      cases.push({ result: fake('deflate', strings[0]!), mode: 'html', global: bad });
     }
     const out = py(
       `res = []
@@ -560,6 +610,7 @@ for c in data:
     if 'name' in c: kw['name'] = c['name']
     if 'global' in c: kw['global_name'] = c['global']
     if 'sync' in c: kw['sync'] = c['sync']
+    if 'decoder' in c: kw['decoder'] = c['decoder']
     try:
         res.append({'ok': u.emit(c['result'], c['mode'], **kw)})
     except ValueError as e:
@@ -568,26 +619,30 @@ print(json.dumps(res))`,
       { input: cases },
     );
     let ok = 0;
-    cases.forEach((c, i) => {
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
       const label = JSON.stringify({ ...c, result: c.result.codec });
       let expected: string | undefined;
+      let message = '';
       try {
-        expected = emit(c.result, c.mode as 'html', {
+        expected = await emit(c.result, c.mode as 'html', {
           ...(c.name === undefined ? {} : { name: c.name }),
           ...(c.global === undefined ? {} : { global: c.global }),
           ...(c.sync === undefined ? {} : { sync: c.sync }),
+          ...(c.decoder === undefined ? {} : { decoder: c.decoder }),
         });
-      } catch {
+      } catch (error) {
         expected = undefined;
+        message = (error as Error).message;
       }
       if (expected === undefined) {
-        expect(out[i].error, label).toMatch(/^utfpack: /);
+        expect(out[i].error, label).toBe(message);
       } else {
         expect(out[i].ok, label).toBe(expected);
         ok++;
       }
-    });
-    expect(ok).toBeGreaterThan(40);
+    }
+    expect(ok).toBeGreaterThan(60);
   });
 
   test('scenes: script and html with and without the decoder', async () => {
@@ -622,6 +677,26 @@ print(json.dumps(res))`,
         result: { ...result, strings: { 'a-b': 'x' } },
         mode: 'html',
       });
+      cases.push({ result: { ...result, strings: { utfpack: 'x' } }, mode: 'html' });
+      cases.push({
+        result: { ...result, strings: { g: 'x' } },
+        mode: 'script',
+        global: 'g',
+      });
+      cases.push({
+        result: { ...result, strings: { utfpack: 'x' } },
+        mode: 'script',
+        global: 'dec',
+      });
+    }
+    for (const bad of RESERVED_NAMES) {
+      const base = {
+        codec: 'deflate',
+        format: 'base91',
+        entry: 'utfpack',
+      } as const;
+      cases.push({ result: { ...base, strings: { [bad]: 'x' } }, mode: 'html' });
+      cases.push({ result: { ...base, strings: { a: 'x' } }, mode: 'script', global: bad });
     }
     const out = py(
       `res = []
@@ -642,17 +717,19 @@ print(json.dumps(res))`,
       const c = cases[i]!;
       const label = JSON.stringify({ ...c, result: c.result.entry });
       let expected: string | undefined;
+      let message = '';
       try {
         expected = await emitScenes(c.result, c.mode as 'html', {
           ...(c.global === undefined ? {} : { global: c.global }),
           ...(c.sync === undefined ? {} : { sync: c.sync }),
           ...(c.decoder === undefined ? {} : { decoder: c.decoder }),
         });
-      } catch {
+      } catch (error) {
         expected = undefined;
+        message = (error as Error).message;
       }
       if (expected === undefined) {
-        expect(out[i].error, label).toMatch(/^utfpack: /);
+        expect(out[i].error, label).toBe(message);
       } else {
         expect(out[i].ok, label).toBe(expected);
         ok++;
@@ -786,12 +863,82 @@ describe('python: CLI', () => {
         ]);
         expect(result.status, result.stderr).toBe(0);
         expectSafe(result.stdout, `${mode}/${format}`);
-        expect(result.stdout).toMatch(/^(<script>)?globalThis\.docs=utfpack\.unpackSync\("/);
+        expect(result.stdout.startsWith(mode === 'html' ? '<script>var utfpack=' : 'var utfpack=')).toBe(true);
+        expect(result.stdout).toMatch(/(^|\n)(<script>)?globalThis\.docs=utfpack\.unpackSync\("/);
         if (mode === 'html') {
           expect(result.stdout.endsWith('</script>\n')).toBe(true);
         }
       }
     }
+  });
+
+  test('a single data set: decoder first by default, --no-decoder leaves it out', () => {
+    const file = join(source, 'a.txt');
+    const html = runPy(['pack', file, '--emit', 'html', '--codec', 'deflate']);
+    expect(html.status, html.stderr).toBe(0);
+    expect(html.stdout.startsWith('<script>var utfpack=')).toBe(true);
+    expect(html.stdout.split('<script>').length - 1).toBe(2);
+    const bare = runPy([
+      'pack', file, '--emit', 'html', '--codec', 'deflate', '--no-decoder',
+    ]);
+    expect(bare.status, bare.stderr).toBe(0);
+    expect(html.stdout.endsWith(bare.stdout)).toBe(true);
+    expect(bare.stdout.startsWith('<script>globalThis.utfpackData=utfpack.unpack("')).toBe(true);
+    for (const flag of ['module', 'string']) {
+      const bad = runPy(['pack', file, '--emit', flag, '--no-decoder']);
+      expect(bad.status, flag).toBe(1);
+      expect(bad.stderr).toMatch(/^utfpack: --no-decoder needs --emit script or html/);
+    }
+  });
+
+  test('--sync narrows auto to lzma for script and html only', () => {
+    const file = join(source, 'a.txt');
+    const script = runPy(['pack', file, '--emit', 'script', '--sync']);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stderr).toMatch(/codec=lzma /);
+    const module = runPy(['pack', file, '--emit', 'module', '--sync']);
+    expect(module.status, module.stderr).toBe(0);
+    expect(module.stderr).toMatch(/codec=deflate /);
+    const bad = runPy(['pack', join(dir, 'missing'), '--emit', 'html', '--codec', 'deflate', '--sync']);
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toBe('utfpack: --sync needs the lzma codec\n');
+  });
+
+  test('names: reserved words, --global and a name equal to it exit 1 naming the identifier', () => {
+    const file = join(source, 'a.txt');
+    for (const bad of ['class', 'await', 'location', 'globalThis', '__proto__', 'eval']) {
+      for (const flag of ['--name', '--global']) {
+        const result = runPy(['pack', file, '--emit', 'script', flag, bad]);
+        expect(result.status, `${flag} ${bad}`).toBe(1);
+        expect(result.stderr).toBe(`utfpack: ${flag} is a reserved name: ${bad}\n`);
+      }
+      const scene = runPy(['pack', '--scene', `${bad}=${file}`, '--scene', `b=${file}`]);
+      expect(scene.status, `scene ${bad}`).toBe(1);
+      expect(scene.stderr).toBe(`utfpack: scene name is a reserved name: ${bad}\n`);
+    }
+    const same = runPy(['pack', file, '--emit', 'html', '--name', 'utfpack']);
+    expect(same.status).toBe(1);
+    expect(same.stderr).toBe(
+      'utfpack: --name is the same as the decoder global name: utfpack\n',
+    );
+    const sceneSame = runPy(['pack', '--scene', `utfpack=${file}`, '--scene', `b=${file}`]);
+    expect(sceneSame.status).toBe(1);
+    expect(sceneSame.stderr).toBe(
+      'utfpack: scene name is the same as the decoder global name: utfpack\n',
+    );
+    // name and global are checked only when they are used
+    const unused = runPy([
+      'pack', file, '--emit', 'module', '--name', 'class', '--global', '1x', '--codec', 'deflate',
+    ]);
+    expect(unused.status, unused.stderr).toBe(0);
+  });
+
+  test('an empty scene exits 1', () => {
+    const empty = join(dir, 'empty-scene');
+    mkdirSync(empty, { recursive: true });
+    const result = runPy(['pack', '--scene', `a=${source}`, '--scene', `b=${empty}`]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe('utfpack: empty scene: b\n');
   });
 
   test('--scene twice makes decoder + scenes, safe to embed', () => {
@@ -898,9 +1045,18 @@ describe('python: CLI', () => {
     const cases: string[][] = [
       ['pack', join(dir, 'missing')],
       ['pack'],
-      ['pack', source, '--name', 'a-b'],
-      ['pack', source, '--global', '1a'],
+      ['pack', source, '--emit', 'script', '--name', 'a-b'],
+      ['pack', source, '--emit', 'script', '--global', '1a'],
+      ['pack', source, '--emit', 'script', '--name', 'class'],
+      ['pack', source, '--emit', 'html', '--global', 'location'],
+      ['pack', source, '--emit', 'html', '--name', 'utfpack'],
       ['pack', source, '--no-decoder'],
+      ['pack', source, '--codec', 'zip'],
+      ['pack', source, '--format', 'base85'],
+      ['pack', source, '--served', 'br'],
+      ['pack', source, '--emit', 'xml'],
+      ['pack', source, '--no-such-option'],
+      ['decoder', '--entry', 'utfpack/nope'],
       ['pack', source, '--string', '--emit', 'html'],
       ['pack', source, '--codec', 'deflate', '--sync', '--emit', 'script'],
       ['pack', '--scene', `a=${other}`, '--scene', `a=${other}`],
@@ -917,13 +1073,11 @@ describe('python: CLI', () => {
     for (const args of cases) {
       const result = runPy(args);
       const label = args.join(' ');
-      // argparse の選択肢エラーは 2、それ以外は 1
-      expect([1, 2], label).toContain(result.status);
-      if (result.status === 1) {
-        expect(result.stderr, label).toMatch(/^utfpack: /);
-      }
+      // argparse の使用法エラーも、それ以外のエラーも、終了コード 1 と utfpack: で始まる 1 行
+      expect(result.status, label).toBe(1);
+      expect(result.stderr, label).toMatch(/^utfpack: .*\n$/);
     }
-  });
+  }, 60_000);
 
   test('symlinks are skipped with a message; duplicate names are refused', () => {
     const tree = join(dir, 'links');

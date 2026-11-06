@@ -170,7 +170,12 @@ for (const runner of sceneRunners) describe(runner.title, () => {
     },
   };
 
-  const cases: { label: string; args: string[]; sync: boolean }[] = [
+  const cases: {
+    label: string;
+    args: string[];
+    sync: boolean;
+    global?: string;
+  }[] = [
     {
       label: 'deflate (dense, async)',
       args: ['--codec', 'deflate', '--format', 'dense'],
@@ -178,9 +183,21 @@ for (const runner of sceneRunners) describe(runner.title, () => {
     },
     { label: 'lzma with --sync', args: ['--codec', 'lzma', '--sync'], sync: true },
     { label: 'auto selection', args: [], sync: false },
+    {
+      label: '--global myDecoder with scene names',
+      args: ['--codec', 'deflate', '--global', 'myDecoder'],
+      sync: false,
+      global: 'myDecoder',
+    },
+    {
+      label: '--global myDecoder with --sync',
+      args: ['--codec', 'lzma', '--sync', '--global', 'myDecoder'],
+      sync: true,
+      global: 'myDecoder',
+    },
   ];
 
-  for (const { label, args, sync } of cases) {
+  for (const { label, args, sync, global: decoderName } of cases) {
     test(label, { timeout: 120_000 }, async () => {
       const dir = mkdtempSync(join(tmpdir(), 'utfpack-scene-'));
       try {
@@ -214,7 +231,7 @@ for (const runner of sceneRunners) describe(runner.title, () => {
           const errors: string[] = [];
           tab.on('pageerror', (error) => errors.push(error.message));
           await tab.goto(pathToFileURL(page2).href);
-          const got = await tab.evaluate(async () => {
+          const got = await tab.evaluate(async (decoderGlobal) => {
             const plain = (value: unknown): string | number[] =>
               typeof value === 'string' ? value : Array.from(value as Uint8Array);
             const g = globalThis as unknown as Record<string, unknown>;
@@ -227,9 +244,17 @@ for (const runner of sceneRunners) describe(runner.title, () => {
                 Object.entries(record).map(([name, value]) => [name, plain(value)]),
               );
             }
-            return { out, isPromise };
-          });
+            const decoders = {
+              named: typeof g[decoderGlobal],
+              default: typeof g.utfpack,
+            };
+            return { out, isPromise, decoders };
+          }, decoderName ?? 'utfpack');
           expect(errors).toEqual([]);
+          expect(got.decoders.named).toBe('object');
+          if (decoderName !== undefined) {
+            expect(got.decoders.default).toBe('undefined');
+          }
 
           for (const [scene, files] of Object.entries(sceneFiles)) {
             const want: Record<string, string | number[]> = {};
@@ -239,6 +264,73 @@ for (const runner of sceneRunners) describe(runner.title, () => {
             expect(got.out[scene], scene).toEqual(want);
             expect(got.isPromise[scene], `${scene} is a promise`).toBe(!sync);
           }
+        } finally {
+          await tab.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+for (const runner of sceneRunners) describe(`browser: one data set made by ${runner.script.endsWith('.py') ? 'Python' : 'CLI'} --emit html`, () => {
+  const files: Record<string, string | Uint8Array> = {
+    'hello.txt': 'こんにちは世界 🙂\n',
+    'image.bin': randomBytes(1024, 0x13572468),
+  };
+
+  for (const { label, args } of [
+    { label: 'default names', args: [] as string[] },
+    {
+      label: '--name myData --global myDecoder',
+      args: ['--name', 'myData', '--global', 'myDecoder'],
+    },
+  ]) {
+    test(label, { timeout: 120_000 }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'utfpack-single-'));
+      try {
+        const input = join(dir, 'in');
+        mkdirSync(input, { recursive: true });
+        for (const [name, data] of Object.entries(files)) {
+          writeFileSync(join(input, name), data);
+        }
+        const out = join(dir, 'body.html');
+        const result = spawnSync(
+          runner.command,
+          [runner.script, 'pack', input, '--base', input, '-o', out, '--emit', 'html', '--codec', 'deflate', ...args],
+          { encoding: 'utf8' },
+        );
+        expect(result.status, result.stderr).toBe(0);
+        const body = readFileSync(out, 'utf8');
+        expect(body.startsWith('<script>var ')).toBe(true);
+
+        const pagePath = join(dir, 'page.html');
+        writeFileSync(
+          pagePath,
+          `<!doctype html><meta charset="utf-8">${body}<body></body>\n`,
+        );
+        const dataName = args.includes('--name') ? 'myData' : 'utfpackData';
+        const tab = await browser.newPage();
+        try {
+          const errors: string[] = [];
+          tab.on('pageerror', (error) => errors.push(error.message));
+          await tab.goto(pathToFileURL(pagePath).href);
+          const got = await tab.evaluate(async (name) => {
+            const g = globalThis as unknown as Record<string, unknown>;
+            const record = (await g[name]) as Record<string, unknown>;
+            return Object.fromEntries(
+              Object.entries(record).map(([key, value]) => [
+                key,
+                typeof value === 'string' ? value : Array.from(value as Uint8Array),
+              ]),
+            );
+          }, dataName);
+          expect(errors).toEqual([]);
+          expect(got).toEqual({
+            'hello.txt': files['hello.txt'],
+            'image.bin': Array.from(files['image.bin'] as Uint8Array),
+          });
         } finally {
           await tab.close();
         }

@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import { DECODER_BYTES, estimate, pack } from '../src/pack.ts';
+import {
+  DECODER_BYTES,
+  GLOBAL_DECODER_BYTES,
+  estimate,
+  pack,
+} from '../src/pack.ts';
 import type { RealCodec, RealFormat } from '../src/pack.ts';
 import { unpack as deflateBase91 } from '../src/index.ts';
 import { unpack as deflateBase64 } from '../src/base64.ts';
@@ -211,8 +216,48 @@ describe('pack: automatic choice', () => {
       expect(DECODER_BYTES[automatic.entry]![served]).toBeGreaterThan(0);
       expect(best).toBeDefined();
       expect(automatic.entry).toBe(best!.entry);
-    });
+    }, 60_000);
   }
+
+  for (const emitMode of ['script', 'html'] as const) {
+    for (const served of ['none', 'gzip', 'brotli'] as const) {
+      test(`emit ${emitMode} with served ${served} selects by GLOBAL_DECODER_BYTES`, async () => {
+        const files = { 'large.txt': largeJapaneseText(24 * 1024) };
+        const automatic = await pack(files, {
+          served,
+          utf8: true,
+          emit: emitMode,
+        });
+        let best: { entry: string; size: number } | undefined;
+        for (const codec of codecs) {
+          for (const format of formats) {
+            const result = await pack(files, {
+              codec,
+              format,
+              served,
+              utf8: true,
+            });
+            const size = estimate(
+              result.string,
+              result.entry,
+              served,
+              GLOBAL_DECODER_BYTES,
+            );
+            if (best === undefined || size < best.size) {
+              best = { entry: result.entry, size };
+            }
+          }
+        }
+        expect(automatic.entry).toBe(best!.entry);
+      }, 60_000);
+    }
+  }
+
+  test('rejects an unknown emit mode', async () => {
+    await expect(
+      pack({ 'a.txt': 'x' }, { emit: 'xml' as never }),
+    ).rejects.toBeInstanceOf(TypeError);
+  });
 
   test('rejects malformed options with TypeError', async () => {
     await expect(
@@ -234,6 +279,15 @@ describe('pack: automatic choice', () => {
 
   test('rejects names that are not well formed', async () => {
     await expect(pack({ '\uD800': 'x' })).rejects.toBeInstanceOf(TypeError);
+  });
+
+  test('rejects string data with a lone surrogate', async () => {
+    await expect(pack({ 'a.txt': 'x\uD800' })).rejects.toThrow(
+      /lone surrogate\): a\.txt/,
+    );
+    await expect(pack({ 'a.txt': '\uDC00y' })).rejects.toBeInstanceOf(TypeError);
+    // a well-formed surrogate pair is fine
+    await expect(pack({ 'a.txt': '🙂' })).resolves.toBeDefined();
   });
 
 });

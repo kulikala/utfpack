@@ -2,6 +2,7 @@ import { runInThisContext } from 'node:vm';
 import { describe, expect, test } from 'vitest';
 import {
   GLOBAL_DECODER_BYTES,
+  RESERVED_NAMES,
   decoderScript,
   emit,
   emitScenes,
@@ -10,6 +11,7 @@ import {
   packScenes,
 } from '../src/pack.ts';
 import type { PackResult, RealCodec, RealFormat } from '../src/pack.ts';
+import { dangerous } from '../scripts/measure.ts';
 
 const entries = [
   'utfpack',
@@ -20,22 +22,10 @@ const entries = [
   'utfpack/lzma-dense',
 ];
 
-const dangerous: [string, (text: string) => boolean][] = [
-  ['</script', (t) => t.toLowerCase().includes('</script')],
-  ['<!--', (t) => t.includes('<!--')],
-  ['<script', (t) => t.toLowerCase().includes('<script')],
-  ['NUL', (t) => t.includes('\u0000')],
-  ['CR', (t) => t.includes('\r')],
-  ['U+2028', (t) => t.includes(' ')],
-  ['U+2029', (t) => t.includes(' ')],
-  ['eval(', (t) => t.includes('eval(')],
-  ['new Function', (t) => /new\s+Function/.test(t)],
-];
-
 // html の構造上の <script> と </script> は除き、中身に危険な並びが無いことを見る
 function expectSafe(text: string, label: string): void {
   text = text.replaceAll('<script>', '').replaceAll('</script>\n', '');
-  for (const [name, test] of dangerous) {
+  for (const { label: name, test } of dangerous) {
     expect(test(text), `${label}: ${name}`).toBe(false);
   }
 }
@@ -83,44 +73,71 @@ describe('emit', () => {
   const deflate = fake('deflate', 'a b#c');
   const lzma = fake('lzma', 'x+y');
 
-  test('module', () => {
-    expect(emit(deflate, 'module')).toBe(
+  test('module', async () => {
+    expect(await emit(deflate, 'module')).toBe(
       'import{unpack}from"utfpack";export default unpack("a b#c");\n',
     );
-    expect(emit(lzma, 'module')).toBe(
+    expect(await emit(lzma, 'module')).toBe(
       'import{unpack}from"utfpack/lzma";export default unpack("x+y");\n',
     );
   });
 
-  test('string', () => {
-    expect(emit(deflate, 'string')).toBe('a b#c');
+  test('string', async () => {
+    expect(await emit(deflate, 'string')).toBe('a b#c');
   });
 
-  test('script', () => {
-    expect(emit(deflate, 'script')).toBe(
+  test('script is the global decoder followed by the data script', async () => {
+    const decoder = await decoderScript('utfpack');
+    expect(await emit(deflate, 'script')).toBe(
+      `${decoder}\nglobalThis.utfpackData=utfpack.unpack("a b#c");\n`,
+    );
+    const up = await decoderScript('utfpack', { global: 'up' });
+    expect(await emit(deflate, 'script', { name: 'doc', global: 'up' })).toBe(
+      `${up}\nglobalThis.doc=up.unpack("a b#c");\n`,
+    );
+    const lzmaDecoder = await decoderScript('utfpack/lzma');
+    expect(await emit(lzma, 'script', { sync: true })).toBe(
+      `${lzmaDecoder}\nglobalThis.utfpackData=utfpack.unpackSync("x+y");\n`,
+    );
+  });
+
+  test('decoder: false leaves the decoder out', async () => {
+    expect(await emit(deflate, 'script', { decoder: false })).toBe(
       'globalThis.utfpackData=utfpack.unpack("a b#c");\n',
     );
-    expect(emit(deflate, 'script', { name: 'doc', global: 'up' })).toBe(
-      'globalThis.doc=up.unpack("a b#c");\n',
-    );
-    expect(emit(lzma, 'script', { sync: true })).toBe(
-      'globalThis.utfpackData=utfpack.unpackSync("x+y");\n',
-    );
+    expect(
+      await emit(lzma, 'html', {
+        name: 'doc',
+        global: 'up',
+        sync: true,
+        decoder: false,
+      }),
+    ).toBe('<script>globalThis.doc=up.unpackSync("x+y");</script>\n');
   });
 
-  test('html', () => {
-    expectSafe(emit(deflate, 'html'), 'emit html');
-    expect(emit(deflate, 'html')).toBe(
-      '<script>globalThis.utfpackData=utfpack.unpack("a b#c");</script>\n',
+  test('html is the decoder in a script element followed by the data', async () => {
+    const decoder = await decoderScript('utfpack');
+    const html = await emit(deflate, 'html');
+    expectSafe(html, 'emit html');
+    expect(html).toBe(
+      `<script>${decoder}</script>\n` +
+        '<script>globalThis.utfpackData=utfpack.unpack("a b#c");</script>\n',
     );
-    expect(emit(lzma, 'html', { name: 'doc', global: 'up', sync: true })).toBe(
-      '<script>globalThis.doc=up.unpackSync("x+y");</script>\n',
-    );
+    expect(html.split('var utfpack=').length - 1).toBe(1);
+    const bare = await emit(deflate, 'html', { decoder: false });
+    expect(html.endsWith(bare)).toBe(true);
+  });
+
+  test('the decoder follows the entry of the result', async () => {
+    const result = await pack({ 'a.txt': 'hello' }, { codec: 'lzma', format: 'base64' });
+    const html = await emit(result, 'html', { global: 'g' });
+    const decoder = await decoderScript('utfpack/lzma-base64', { global: 'g' });
+    expect(html.startsWith(`<script>${decoder}</script>\n<script>globalThis.`)).toBe(true);
   });
 
   test('real output of every codec and format has no dangerous sequence', async () => {
     const files = {
-      'a.txt': '<script>alert(1)</script><!-- x --> \u2028 eval( new Function \r\n',
+      'a.txt': '<script>alert(1)</script><!-- x -->   eval( new Function \r\n',
       'b.bin': new Uint8Array(Array.from({ length: 600 }, (_, i) => (i * 37) & 255)),
     };
     const codecs: RealCodec[] = ['deflate', 'lzma'];
@@ -129,34 +146,86 @@ describe('emit', () => {
       for (const format of formats) {
         const result = await pack(files, { codec, format });
         const label = `${codec}/${format}`;
-        expectSafe(emit(result, 'html'), label);
-        expectSafe(emit(result, 'script'), label);
+        expectSafe(await emit(result, 'html'), label);
+        expectSafe(await emit(result, 'script'), label);
       }
     }
   });
 
-  test('sync needs the lzma codec', () => {
-    expect(() => emit(deflate, 'script', { sync: true })).toThrow(TypeError);
-    expect(() => emit(deflate, 'html', { sync: true })).toThrow(TypeError);
+  test('the script runs in Node and the data decodes', async () => {
+    const result = await pack(
+      { 'a.txt': 'こんにちは', 'n/b.bin': new Uint8Array([0xff, 0xfe, 0x80]) },
+      { codec: 'deflate' },
+    );
+    runInThisContext(
+      await emit(result, 'script', { name: 'singleDoc', global: 'singleDec' }),
+    );
+    const g = globalThis as unknown as Record<string, Promise<unknown>>;
+    expect(await g.singleDoc).toEqual({
+      'a.txt': 'こんにちは',
+      'n/b.bin': new Uint8Array([0xff, 0xfe, 0x80]),
+    });
   });
 
-  test('name and global must be identifiers', () => {
+  test('sync needs the lzma codec (script and html only)', async () => {
+    await expect(emit(deflate, 'script', { sync: true })).rejects.toThrow(
+      TypeError,
+    );
+    await expect(emit(deflate, 'html', { sync: true })).rejects.toThrow(
+      TypeError,
+    );
+    expect(await emit(deflate, 'module', { sync: true })).toBe(deflate.module);
+  });
+
+  test('name and global must be identifiers', async () => {
     for (const bad of ['', '1a', 'a-b', 'a b', 'a.b', 'a;b', 'a"b', '日本']) {
-      expect(() => emit(deflate, 'script', { name: bad }), bad).toThrow(
-        TypeError,
+      await expect(emit(deflate, 'script', { name: bad }), bad).rejects.toThrow(
+        /not a JS identifier/,
       );
-      expect(() => emit(deflate, 'html', { global: bad }), bad).toThrow(
-        TypeError,
+      await expect(emit(deflate, 'html', { global: bad }), bad).rejects.toThrow(
+        /not a JS identifier/,
       );
     }
     for (const good of ['a', '_a', '$a', 'a1', 'utfpackData']) {
-      expect(() => emit(deflate, 'script', { name: good, global: good })).not
-        .toThrow();
+      await expect(
+        emit(deflate, 'script', { name: good, global: `${good}G` }),
+      ).resolves.toBeTypeOf('string');
     }
   });
 
-  test('unknown mode', () => {
-    expect(() => emit(deflate, 'xml' as 'html')).toThrow(TypeError);
+  test('reserved words and window properties are refused and named in the error', async () => {
+    expect(RESERVED_NAMES).toContain('class');
+    expect(RESERVED_NAMES).toContain('__proto__');
+    expect(RESERVED_NAMES).toContain('location');
+    expect(RESERVED_NAMES).toContain('globalThis');
+    for (const bad of RESERVED_NAMES) {
+      await expect(emit(deflate, 'script', { name: bad }), bad).rejects.toThrow(
+        `name is a reserved name: ${bad}`,
+      );
+      await expect(emit(deflate, 'html', { global: bad }), bad).rejects.toThrow(
+        `global is a reserved name: ${bad}`,
+      );
+      await expect(decoderScript('utfpack', { global: bad }), bad).rejects.toThrow(
+        `reserved name: ${bad}`,
+      );
+    }
+  });
+
+  test('name equal to the global name is refused', async () => {
+    await expect(emit(deflate, 'script', { name: 'utfpack' })).rejects.toThrow(
+      'name is the same as the decoder global name: utfpack',
+    );
+    await expect(
+      emit(deflate, 'html', { name: 'up', global: 'up' }),
+    ).rejects.toThrow('same as the decoder global name: up');
+    // module and string do not use name or global
+    expect(await emit(deflate, 'module', { name: 'class', global: 'class' })).toBe(
+      deflate.module,
+    );
+  });
+
+  test('unknown mode', async () => {
+    await expect(emit(deflate, 'xml' as 'html')).rejects.toThrow(TypeError);
   });
 });
 
@@ -271,6 +340,41 @@ describe('packScenes and emitScenes', () => {
         `globalThis.a=g.unpackSync(${JSON.stringify(result.strings.a)});\n` +
         `globalThis.b=g.unpackSync(${JSON.stringify(result.strings.b)});\n`,
     );
+  });
+
+  test('emitScenes refuses reserved scene names and a scene named like the decoder', async () => {
+    const result = await packScenes(
+      { a: { 'a.txt': 'x' } },
+      { codec: 'deflate' },
+    );
+    for (const bad of RESERVED_NAMES) {
+      await expect(
+        emitScenes({ ...result, strings: { [bad]: 'x' } }, 'html'),
+        bad,
+      ).rejects.toThrow(`scene name is a reserved name: ${bad}`);
+      await expect(
+        emitScenes(result, 'html', { global: bad }),
+        bad,
+      ).rejects.toThrow(`global is a reserved name: ${bad}`);
+    }
+    await expect(
+      emitScenes({ ...result, strings: { utfpack: 'x', b: 'y' } }, 'script'),
+    ).rejects.toThrow('scene name is the same as the decoder global name: utfpack');
+    await expect(
+      emitScenes({ ...result, strings: { g: 'x' } }, 'script', { global: 'g' }),
+    ).rejects.toThrow('same as the decoder global name: g');
+    // another global name frees the scene name
+    await expect(
+      emitScenes({ ...result, strings: { utfpack: 'x' } }, 'script', {
+        global: 'dec',
+      }),
+    ).resolves.toContain('globalThis.utfpack=dec.unpack(');
+  });
+
+  test('an empty scene is an error', async () => {
+    await expect(
+      packScenes({ a: { 'a.txt': 'x' }, b: {} }),
+    ).rejects.toThrow('empty scene: b');
   });
 
   test('emitScenes rejects bad scene names, sync with deflate, bad global', async () => {

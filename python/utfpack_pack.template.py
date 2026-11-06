@@ -16,7 +16,7 @@ Usage:
         [--codec auto|deflate|lzma] [--format auto|base91|base64|dense]
         [--served none|gzip|brotli] [--utf8]
         [--emit module|string|script|html] [--string]
-        [--name ident] [--global ident] [--sync]
+        [--name ident] [--global ident] [--sync] [--no-decoder]
     python3 utfpack_pack.py pack --scene name=path --scene name=path ...
         [-o out] [--emit script|html] [--global ident] [--sync] [--no-decoder]
         [--codec ...] [--format ...] [--served ...] [--utf8]
@@ -25,8 +25,10 @@ Usage:
 
 Library use:
     import utfpack_pack
-    result = utfpack_pack.pack({'a.txt': 'text', 'b.bin': b'\\x00\\x01'})
-    html = utfpack_pack.emit(result, 'html')
+    result = utfpack_pack.pack({'a.txt': 'text', 'b.bin': b'\\x00\\x01'},
+                               emit='html')
+    html = utfpack_pack.emit(result, 'html')  # decoder + data
+    data_only = utfpack_pack.emit(result, 'html', decoder=False)
     scenes = utfpack_pack.pack_scenes({'one': {...}, 'two': {...}})
     page = utfpack_pack.emit_scenes(scenes, 'html')
 
@@ -103,6 +105,31 @@ def _error(message):
 
 # ---------------------------------------------------------------- identifiers
 
+# Names that are valid JS identifiers but not usable as --name, a scene name or
+# --global (the same list as RESERVED_NAMES in src/pack.ts).
+_RESERVED_NAMES = (
+    # ECMAScript reserved words
+    'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+    'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false',
+    'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new',
+    'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try',
+    'typeof', 'var', 'void', 'while', 'with', 'yield',
+    # strict-mode reserved words and contextual keywords
+    'let', 'static', 'implements', 'interface', 'package', 'private',
+    'protected', 'public', 'await',
+    # window properties
+    'globalThis', 'window', 'self', 'top', 'parent', 'frames', 'opener',
+    'document', 'location', 'name', 'history', 'navigator', 'screen',
+    'origin', 'closed', 'length', 'status', 'frameElement', 'customElements',
+    'localStorage', 'sessionStorage', 'indexedDB', 'crypto', 'performance',
+    'caches',
+    # global values and special names
+    'undefined', 'NaN', 'Infinity', 'eval', 'arguments', '__proto__',
+    'constructor', 'prototype', 'hasOwnProperty', 'toString', 'valueOf',
+)
+_RESERVED = frozenset(_RESERVED_NAMES)
+
+
 def _is_identifier(value):
     # Same rule as the Node side: /^[A-Za-z_$][A-Za-z0-9_$]*$/ (ASCII only).
     if not value:
@@ -120,6 +147,14 @@ def _is_identifier(value):
 def _check_identifier(value, label):
     if not isinstance(value, str) or not _is_identifier(value):
         raise _error('%s is not a JS identifier: %s' % (label, value))
+    if value in _RESERVED:
+        raise _error('%s is a reserved name: %s' % (label, value))
+
+
+def _check_not_global(value, global_name, label):
+    if value == global_name:
+        raise _error('%s is the same as the decoder global name: %s'
+                     % (label, value))
 
 
 # ----------------------------------------------------------------- base91
@@ -408,8 +443,8 @@ def _string_cost(s, served):
     return _gzip_size(raw)
 
 
-def _estimate(s, entry, served):
-    decoder = DECODER_BYTES[entry]
+def _estimate(s, entry, served, table=None):
+    decoder = (DECODER_BYTES if table is None else table)[entry]
     return _string_cost(s, served) + decoder['min' if served == 'none' else served]
 
 
@@ -420,13 +455,15 @@ def _decoder_bytes_of(entry, served):
     return decoder['min' if served == 'none' else served]
 
 
-def _validate_options(codec, fmt, served):
+def _validate_options(codec, fmt, served, emit_mode='module'):
     if codec not in ('auto',) + _CODECS:
         raise _error('unknown codec: %s' % (codec,))
     if fmt not in ('auto',) + _FORMATS:
         raise _error('unknown format: %s' % (fmt,))
     if served not in _SERVED:
         raise _error('unknown served: %s' % (served,))
+    if emit_mode not in _EMIT_MODES:
+        raise _error('unknown emit mode: %s' % (emit_mode,))
 
 
 def _candidates(codec, fmt, utf8):
@@ -439,12 +476,18 @@ def _candidates(codec, fmt, utf8):
     return codecs, formats, allow_dense
 
 
-def pack(files, codec='auto', format='auto', served='none', utf8=False):
+def pack(files, codec='auto', format='auto', served='none', utf8=False,
+         emit='module'):
     """Pack `files` (name -> str or bytes) into one string.
+
+    `emit` says how the result will be rendered: 'script' and 'html' choose
+    among the candidates with GLOBAL_DECODER_BYTES (the decoder that goes into
+    the page), 'module' and 'string' with DECODER_BYTES.
 
     Returns {'string', 'codec', 'format', 'entry', 'module'}.
     """
-    _validate_options(codec, format, served)
+    _validate_options(codec, format, served, emit)
+    table = GLOBAL_DECODER_BYTES if emit in ('script', 'html') else None
     container = pack_container(_prepare_entries(files))
     codecs, formats, allow_dense = _candidates(codec, format, utf8)
 
@@ -456,7 +499,7 @@ def pack(files, codec='auto', format='auto', served='none', utf8=False):
                 continue
             entry = _entry_of(c, f)
             string = _encode_format(data, f)
-            size = _estimate(string, entry, served)
+            size = _estimate(string, entry, served, table)
             if best is None or size < best['size']:
                 best = {'codec': c, 'format': f, 'entry': entry,
                         'string': string, 'size': size}
@@ -475,16 +518,21 @@ def pack(files, codec='auto', format='auto', served='none', utf8=False):
 
 
 def pack_scenes(scenes, codec='auto', format='auto', served='none',
-                utf8=False):
+                utf8=False, emit='script'):
     """Pack several scenes (name -> files) with one shared codec and format.
 
     Returns {'codec', 'format', 'entry', 'strings'} where strings maps each
-    scene name to its string.
+    scene name to its string.  Scenes are always rendered as script or html, so
+    the candidates are chosen with GLOBAL_DECODER_BYTES (`emit` is accepted for
+    symmetry with pack()).
     """
-    _validate_options(codec, format, served)
+    _validate_options(codec, format, served, emit)
     names = list(scenes)
     if not names:
         raise _error('no scenes')
+    for n in names:
+        if not scenes[n]:
+            raise _error('empty scene: %s' % (n,))
     containers = [pack_container(_prepare_entries(scenes[n])) for n in names]
     codecs, formats, allow_dense = _candidates(codec, format, utf8)
 
@@ -545,28 +593,42 @@ def _emit_text(string, mode, name, global_name, sync):
     return '<script>' + script[:-1] + '</script>\n'
 
 
-def _check_emit_options(codec, name, global_name, sync):
-    name = 'utfpackData' if name is None else name
+def _check_emit_options(codec, global_name, sync):
     global_name = 'utfpack' if global_name is None else global_name
-    _check_identifier(name, 'name')
     _check_identifier(global_name, 'global')
     sync = bool(sync)
     if sync and codec != 'lzma':
         raise _error('sync needs the lzma codec')
-    return name, global_name, sync
+    return global_name, sync
 
 
-def emit(result, mode, name='utfpackData', global_name='utfpack', sync=False):
-    """Render a pack() result as 'module', 'string', 'script' or 'html'."""
+def _decoder_prefix(entry, mode, global_name):
+    text = decoder_script(entry, global_name)
+    return text + '\n' if mode == 'script' \
+        else '<script>' + text + '</script>\n'
+
+
+def emit(result, mode, name='utfpackData', global_name='utfpack', sync=False,
+         decoder=True):
+    """Render a pack() result as 'module', 'string', 'script' or 'html'.
+
+    'script' and 'html' return the global decoder followed by the data script;
+    decoder=False leaves the decoder out.
+    """
     if mode not in _EMIT_MODES:
         raise _error('unknown emit mode: %s' % (mode,))
-    name, global_name, sync = _check_emit_options(
-        result['codec'], name, global_name, sync)
     if mode == 'module':
         return result['module']
     if mode == 'string':
         return result['string']
-    return _emit_text(result['string'], mode, name, global_name, sync)
+    name = 'utfpackData' if name is None else name
+    _check_identifier(name, 'name')
+    global_name, sync = _check_emit_options(
+        result['codec'], global_name, sync)
+    _check_not_global(name, global_name, 'name')
+    prefix = _decoder_prefix(result['entry'], mode, global_name) \
+        if decoder else ''
+    return prefix + _emit_text(result['string'], mode, name, global_name, sync)
 
 
 def emit_scenes(result, mode, global_name='utfpack', sync=False, decoder=True):
@@ -574,16 +636,15 @@ def emit_scenes(result, mode, global_name='utfpack', sync=False, decoder=True):
     scene (mode 'script' or 'html')."""
     if mode not in ('script', 'html'):
         raise _error('unknown emit mode: %s' % (mode,))
-    _, global_name, sync = _check_emit_options(
-        result['codec'], None, global_name, sync)
+    global_name, sync = _check_emit_options(
+        result['codec'], global_name, sync)
     names = list(result['strings'])
     for name in names:
         _check_identifier(name, 'scene name')
+        _check_not_global(name, global_name, 'scene name')
     out = []
     if decoder:
-        text = decoder_script(result['entry'], global_name)
-        out.append(text + '\n' if mode == 'script'
-                   else '<script>' + text + '</script>\n')
+        out.append(_decoder_prefix(result['entry'], mode, global_name))
     for name in names:
         out.append(_emit_text(result['strings'][name], mode, name,
                               global_name, sync))
@@ -665,17 +726,12 @@ def _as_is_size(files):
             text = data.decode('utf-8')
         except UnicodeDecodeError:
             return None
-        if text.startswith('﻿'):
+        if text.startswith('\ufeff'):
             text = text[1:]
         texts[name] = text
     source = 'export default %s;' % json.dumps(
         texts, ensure_ascii=False, separators=(',', ':'))
     return len(source.encode('utf-8'))
-
-
-def _need_identifier(value, label):
-    if not _is_identifier(value):
-        _fail('%s is not a JS identifier: %s' % (label, value))
 
 
 def _write_output(output, content):
@@ -687,6 +743,18 @@ def _write_output(output, content):
     else:
         with open(output, 'wb') as handle:
             handle.write(raw)
+
+
+def _pack_codec(args, script_output):
+    # --sync needs the lzma entries: for script / html output a missing --codec
+    # becomes lzma, and deflate with --sync is refused before packing.  With
+    # module / string output --sync is not used.
+    sync = script_output and args.sync
+    codec = args.codec if args.codec is not None \
+        else ('lzma' if sync else 'auto')
+    if sync and codec == 'deflate':
+        _fail('--sync needs the lzma codec')
+    return codec
 
 
 def _command_pack_scenes(args, output):
@@ -701,10 +769,9 @@ def _command_pack_scenes(args, output):
     emit_mode = args.emit if args.emit is not None else 'html'
     if emit_mode not in ('script', 'html'):
         _fail('--scene needs --emit script or html, not %s' % emit_mode)
-    codec = args.codec if args.codec is not None \
-        else ('lzma' if args.sync else 'auto')
+    codec = _pack_codec(args, True)
     if args.global_name is not None:
-        _need_identifier(args.global_name, '--global')
+        _check_identifier(args.global_name, '--global')
 
     exclude = None if output is None else os.path.abspath(output)
     record = {}
@@ -713,7 +780,8 @@ def _command_pack_scenes(args, output):
         if eq <= 0:
             _fail('--scene needs <name>=<path>: %s' % spec)
         name, path = spec[:eq], spec[eq + 1:]
-        _need_identifier(name, 'scene name')
+        _check_identifier(name, 'scene name')
+        _check_not_global(name, args.global_name or 'utfpack', 'scene name')
         if name in record:
             _fail('duplicate scene name: %s' % name)
         if path == '':
@@ -723,7 +791,7 @@ def _command_pack_scenes(args, output):
         record[name] = dict(files)
 
     result = pack_scenes(record, codec=codec, format=args.format,
-                         served=args.served, utf8=args.utf8)
+                         served=args.served, utf8=args.utf8, emit=emit_mode)
     with_decoder = not args.no_decoder
     content = emit_scenes(result, emit_mode, global_name=args.global_name,
                           sync=args.sync, decoder=with_decoder)
@@ -745,27 +813,28 @@ def _command_pack(args):
     if args.scene:
         _command_pack_scenes(args, output)
         return
-    if args.no_decoder:
-        _fail('--no-decoder needs --scene')
-    codec = args.codec if args.codec is not None \
-        else ('lzma' if args.sync else 'auto')
     if args.string and args.emit is not None and args.emit != 'string':
         _fail('--string conflicts with --emit ' + args.emit)
     mode = 'string' if args.string else (args.emit or 'module')
-    if args.name is not None:
-        _need_identifier(args.name, '--name')
-    if args.global_name is not None:
-        _need_identifier(args.global_name, '--global')
+    script_output = mode in ('script', 'html')
+    if args.no_decoder and not script_output:
+        _fail('--no-decoder needs --emit script or html')
+    codec = _pack_codec(args, script_output)
+    # --name and --global are used (and checked) for script and html only
+    name = args.name if args.name is not None else 'utfpackData'
+    global_name = args.global_name if args.global_name is not None \
+        else 'utfpack'
+    if script_output:
+        _check_identifier(name, '--name')
+        _check_identifier(global_name, '--global')
+        _check_not_global(name, global_name, '--name')
 
     files = _collect(args.paths, args.base,
                      None if output is None else os.path.abspath(output))
     result = pack(dict(files), codec=codec, format=args.format,
-                  served=args.served, utf8=args.utf8)
-    content = emit(result, mode,
-                   name=args.name if args.name is not None else 'utfpackData',
-                   global_name=args.global_name
-                   if args.global_name is not None else 'utfpack',
-                   sync=args.sync)
+                  served=args.served, utf8=args.utf8, emit=mode)
+    content = emit(result, mode, name=name, global_name=global_name,
+                   sync=args.sync, decoder=not args.no_decoder)
     _write_output(output, content)
 
     size = _as_is_size(files)
@@ -786,7 +855,7 @@ def _command_decoder(args):
     if mode not in ('script', 'html'):
         _fail('decoder needs --emit script or html, not %s' % mode)
     if args.global_name is not None:
-        _need_identifier(args.global_name, '--global')
+        _check_identifier(args.global_name, '--global')
     text = decoder_script(args.entry, args.global_name)
     content = text + '\n' if mode == 'script' \
         else '<script>' + text + '</script>\n'
@@ -796,7 +865,13 @@ def _command_decoder(args):
 def _build_parser():
     import argparse
 
-    parser = argparse.ArgumentParser(
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            # usage errors look like every other error: one line, exit code 1
+            sys.stderr.write('utfpack: %s\n' % message)
+            raise SystemExit(1)
+
+    parser = Parser(
         prog='utfpack_pack.py',
         description=('Pack files into one JavaScript-safe string for the '
                      'utfpack decoders (encoder only; decoding runs in the '
@@ -834,15 +909,15 @@ def _build_parser():
                         help='same as --emit string')
     parser.add_argument('--name', metavar='IDENT',
                         help='global variable that receives the data '
-                             '(default utfpackData)')
+                             '(script and html output; default utfpackData)')
     parser.add_argument('--global', dest='global_name', metavar='IDENT',
                         help='global name of the decoder (default utfpack)')
     parser.add_argument('--sync', action='store_true',
-                        help='use unpackSync (lzma only)')
+                        help='use unpackSync (script and html output; lzma only)')
     parser.add_argument('--scene', action='append', metavar='NAME=PATH',
                         help='one scene; give it twice or more')
     parser.add_argument('--no-decoder', action='store_true',
-                        help='scene mode: leave the decoder out')
+                        help='script and html output: leave the decoder out')
     parser.add_argument('--entry', choices=_ENTRIES, metavar='ENTRY',
                         help='decoder: one of ' + ', '.join(_ENTRIES))
     return parser

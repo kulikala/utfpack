@@ -1,5 +1,6 @@
 import { build } from 'esbuild';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 const entries = [
   ['dist/index.js', 'utfpack.js'],
@@ -11,6 +12,23 @@ const entries = [
 ];
 
 mkdirSync('dist/global', { recursive: true });
+
+// 出力は classic script として読めること、新しい vm コンテキストで実行すると
+// utfpack.unpack が関数になること（import / export の取り残しや組み替えの崩れはここで落ちる）。
+function check(text, output) {
+  try {
+    new vm.Script(text, { filename: output });
+    const context = vm.createContext({});
+    vm.runInContext(text, context, { filename: output });
+    const type = vm.runInContext('typeof utfpack.unpack', context);
+    if (type !== 'function') {
+      throw new Error(`typeof utfpack.unpack is ${type}`);
+    }
+  } catch (error) {
+    console.error(`build-global: ${output} is not a working decoder: ${error.message}`);
+    process.exit(1);
+  }
+}
 
 for (const [input, output] of entries) {
   const result = await build({
@@ -42,14 +60,10 @@ for (const [input, output] of entries) {
   });
   const body = esm.slice(0, match.index);
   const text = `var utfpack=(()=>{"use strict";${body}return{${pairs.join(',')}}})();`;
-  if (/\bimport\b|\bexport\b/.test(text.replace(/"[^"]*"/g, ''))) {
-    // 文字列の外に import / export が残っていたら組み替えが不完全
-    console.error(`build-global: leftover import/export in ${output}`);
-    process.exit(1);
-  }
   if (!text.startsWith('var utfpack=')) {
     console.error(`build-global: ${output} does not start with "var utfpack="`);
     process.exit(1);
   }
+  check(text, output);
   writeFileSync(`dist/global/${output}`, text);
 }
