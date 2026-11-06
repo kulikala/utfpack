@@ -9,7 +9,7 @@ const { 'a.json': a, 'b.txt': b } = await files;
 
 The gain is largest when the JS file is delivered without HTTP compression. In the six measured sets of files (see Results), the packed module is 20% to 76% smaller than a module that embeds the same texts directly, when the bundler keeps UTF-8; with esbuild's default settings, which escape non-ASCII text, the reduction reaches 85%. When the file is served with gzip, packing was smaller on every measured set from 27.6 KB of text up and larger on the 4.8 KB set; sizes in between were not measured. With brotli, packing is within about 1% on the three sets of large files and larger on the small sets and on the set of 141 small files. Serving the files separately and fetching them over a compressed connection is an alternative that this README does not measure.
 
-Terms used below: a **bundle** is the set of files packed together; **as-is** means embedding the texts directly in a JS module without packing; the **codec** is the compression (deflate or LZMA); the **format** is the text encoding of the compressed bytes (base91, base64 or dense); an **entry point** is the package module that decodes one codec and format, such as `utfpack/lzma`.
+Terms used below: a **bundle** is the set of files packed together; **as-is** means embedding the texts directly in a JS module without packing; the **codec** is the compression (deflate or LZMA); the **format** is the text encoding of the compressed bytes (base91, base64 or dense); an **entry point** is the package module that decodes one codec and format, such as `utfpack/lzma`; a **scene** is a named data set that a page reads from its own global (a property of `globalThis`); a **global decoder** is a prebuilt decoder script that defines the global `utfpack`, so a page loads it with a `<script>` tag instead of an import.
 
 ## Install
 
@@ -25,7 +25,7 @@ Install it as a regular dependency: the generated module imports its decoder fro
 npx utfpack pack data --base data -o data.js
 ```
 
-`pack` reads every file under `data/` and stores each name relative to the parent of `data/` (the file `data/a.json` is stored as `data/a.json`; add `--base data` to store `a.json`). It writes `data.js` and prints the chosen codec and encoding with two sizes on stderr. For the eight dataset files of bundle A (see Results):
+`pack` reads every file under `data/`. With `--base data`, each name is stored relative to `data/`, so `data/a.json` is stored as `a.json`; without `--base`, the name keeps the directory, `data/a.json`. It writes `data.js` and prints the chosen codec and encoding with two sizes on stderr. For the eight dataset files of bundle A (see Results):
 
 ```
 codec=lzma format=base91 entry=utfpack/lzma output=1104298 as-is=3629493
@@ -95,26 +95,56 @@ To keep the data in one HTML file without a bundler, see Single HTML page.
 
   Paste the file into the page, then the page code. The data script runs at once and calls `utfpack.unpack`, so the decoder is defined before it, in the same file. With `--emit script` the file has the same two parts without the `<script>` tags (the decoder, a newline, the data script), for a `.js` file loaded with a classic `<script src>`.
 
-The page code reads the data from the global:
+The page code reads the data from the global. It must come after the pasted tags. Three working forms:
 
-```js
-const files = await globalThis.utfpackData; // a Promise of { 'a.json': …, 'b.txt': … }
+```html
+<!-- (a) module script: top-level await -->
+<script type="module">
+  const files = await globalThis.utfpackData; // { 'a.json': …, 'b.txt': … }
+  …
+</script>
+
+<!-- (b) classic script -->
+<script>
+  utfpackData.then((files) => {
+    …
+  });
+</script>
+
+<!-- (c) with --sync (LZMA only): the global is the record itself -->
+<script>
+  const files = utfpackData;
+  …
+</script>
 ```
 
-With `--sync`, the data script calls `unpackSync` and `globalThis.utfpackData` is the record itself, without `await`. `unpackSync` exists only in the LZMA entries, so with `--emit script` or `--emit html`, `--sync` picks LZMA when `--codec` is not given and `--codec deflate` is an error before any file is read.
+Top-level `await` works only in `<script type="module">`; a classic `<script>` uses `.then`. Without `--sync`, `globalThis.utfpackData` is a Promise of the record. With `--sync`, the data script calls `unpackSync` and the global is the record, without `await`. `unpackSync` exists only in the LZMA entries, so with `--emit script` or `--emit html`, `--sync` picks LZMA when `--codec` is not given and `--codec deflate` is an error before any file is read.
 
 ```sh
 npx utfpack pack data --base data --emit html --sync
 ```
 
-`--no-decoder` leaves the decoder out and writes the data script only. Use it for a second data set on a page whose decoder is already there (the same codec and format, so pass `--codec` and `--format`; the decoder of that entry comes from `utfpack decoder --entry <entry>`):
+`--no-decoder` leaves the decoder out and writes the data script only. Use it for a second data set on a page whose decoder is already there. The second data set uses the scene form, so that its names are relative to its own directory, and the same codec and format as the decoder (pass `--codec` and `--format`; the decoder of that entry comes from `utfpack decoder --entry <entry>`):
 
 ```sh
 npx utfpack decoder --entry utfpack/lzma --emit html -o decoder.html
-npx utfpack pack more --codec lzma --format base91 --emit html --name more --no-decoder -o more.html
+npx utfpack pack --scene more=more --codec lzma --format base91 --no-decoder -o more.html
 ```
 
+The scene name `more` is the global that receives the files. **Key rule:** in scene form, names are relative to the scene's directory (`more/x.json` is stored as `x.json`; a file path is stored under its own name). With positional paths, names are relative to `--base`, or to the parent of each path without it.
+
 With `--emit script` or `--emit html`, `pack` compares the candidates with the sizes of the global decoders (the files that go into the page), not with the module entries. The decoder files are the six entries of the table below, built ahead of time, so `--emit html` does not call esbuild.
+
+Global decoder sizes in bytes (`npm run size`: esbuild, minified, then gzip -9 and brotli 11). Each file starts with `var utfpack=` and is 31 to 83 bytes larger than the matching module entry:
+
+| Entry | Codec | Encoding | Decoder min | gzip | brotli |
+|---|---|---|---:|---:|---:|
+| `utfpack` | deflate | base91 | 1,128 | 685 | 623 |
+| `utfpack/base64` | deflate | base64 | 824 | 513 | 449 |
+| `utfpack/dense` | deflate | dense | 2,980 | 1,508 | 1,381 |
+| `utfpack/lzma` | LZMA | base91 | 3,650 | 1,877 | 1,750 |
+| `utfpack/lzma-base64` | LZMA | base64 | 3,346 | 1,725 | 1,597 |
+| `utfpack/lzma-dense` | LZMA | dense | 5,490 | 2,669 | 2,479 |
 
 **Names.** `--name` (default `utfpackData`) is the global that receives the data, `--global` (default `utfpack`) is the global of the decoder, and a scene name is the global that receives that scene. All three must be ASCII JS identifiers outside this list:
 
@@ -135,11 +165,11 @@ Conditions:
 
 - `dense` is chosen only with `--utf8` or `--format dense`. A fragment that contains dense text has no charset declaration of its own, so the page needs `<meta charset="utf-8">`; without it the browser may read the fragment in another charset and the data does not decode.
 - An XHTML page (`application/xhtml+xml`) needs `--format base64` or a CDATA section around each script, because base91 and dense contain `&`.
-- Treat the output as generated: do not edit it by hand, and keep it as one line per tag.
+- The output has one `<script>` tag per line, the decoder tag first. Each data line (in scene mode, each scene's line) may be moved to a different place in the page as long as it stays after the decoder tag and is not edited inside. The decoder tag may also be produced separately with `utfpack decoder --entry <entry> --emit html`.
 
 ## Multiple scenes
 
-A page that carries data in several places (one per level, screen or language) ships the decoder once. Each part is a **scene**: a name and the files under it. `--scene <name>=<path>` adds one scene; the name is the global that receives its files and follows the name rules of Single HTML page. A directory path stores names relative to that directory; a file path stores the file under its own name. A scene without files is an error.
+A page that carries data in several places (one per level, screen or language) ships the decoder once. Each part is a **scene**: a name and the files under it. `--scene <name>=<path>` adds one scene; the name is the global that receives its files and follows the name rules of Single HTML page. Names follow the key rule in Single HTML page. A scene without files is an error. The output has one `<script>` line per scene after the decoder line; each scene's line may be moved to the place in the page that uses it, as long as it stays after the decoder line and is not edited inside.
 
 ```sh
 npx utfpack pack --scene a=dir1 --scene b=dir2 --emit html -o scenes.html
@@ -157,31 +187,53 @@ codec=deflate format=base64 entry=utfpack/base64 decoder=824 scenes: a=36 b=20 o
 <script>globalThis.b=utfpack.unpack("Y+RIyi8u1iupKOEGMbgA");</script>
 ```
 
-The page reads `await globalThis.a` and `await globalThis.b`. `--emit script` writes the same without the tags, `--sync` and `--global` work as in the single-page form, and `--no-decoder` leaves the decoder out.
+The page code comes after the tags and reads each scene from its global. Three working forms:
 
-To add a scene to a page later, write the decoder once and each scene on its own, with the same codec and format everywhere (`--no-decoder` leaves the decoder out of a single data set, as in Single HTML page):
+```html
+<!-- (a) module script: top-level await -->
+<script type="module">
+  const fa = await globalThis.a; // { 'x.txt': '1' } for scene a
+  const fb = await globalThis.b;
+  …
+</script>
+
+<!-- (b) classic script -->
+<script>
+  Promise.all([a, b]).then(([fa, fb]) => {
+    …
+  });
+</script>
+
+<!-- (c) with --sync (LZMA only): each global is the record itself -->
+<script>
+  const fa = a, fb = b;
+  …
+</script>
+```
+
+Top-level `await` works only in `<script type="module">`. `--emit script` writes the same without the tags, `--sync` and `--global` work as in the single-page form, and `--no-decoder` leaves the decoder out.
+
+To add a scene to a page later, write each new scene with `--no-decoder` and the same codec and format as the decoder already on the page; the first pack prints them on stderr (`codec=… format=… entry=…`). Write the decoder with `utfpack decoder` only if the page does not have it yet, and place it before every scene line (`--no-decoder` leaves the decoder out; `dirC/x.json` is stored as `x.json`, by the key rule in Single HTML page):
 
 ```sh
 npx utfpack decoder --entry utfpack/lzma --emit html -o decoder.html
-npx utfpack pack dirC --codec lzma --format base91 --emit html --name sceneC --no-decoder -o sceneC.html
+npx utfpack pack --scene sceneC=dirC --codec lzma --format base91 --no-decoder -o sceneC.html
 ```
 
 All scenes of a page use the same codec and format, because there is one decoder per codec and format. Loading two decoders replaces the global `utfpack`; give them different names with `--global` (`decoder --global lib2` and `pack … --global lib2`) to use both.
 
-Global decoder sizes in bytes (`npm run size`: esbuild, minified, then gzip -9 and brotli 11). Each file starts with `var utfpack=` and is 31 to 83 bytes larger than the matching module entry:
-
-| Entry | Codec | Encoding | Decoder min | gzip | brotli |
-|---|---|---|---:|---:|---:|
-| `utfpack` | deflate | base91 | 1,128 | 685 | 623 |
-| `utfpack/base64` | deflate | base64 | 824 | 513 | 449 |
-| `utfpack/dense` | deflate | dense | 2,980 | 1,508 | 1,381 |
-| `utfpack/lzma` | LZMA | base91 | 3,650 | 1,877 | 1,750 |
-| `utfpack/lzma-base64` | LZMA | base64 | 3,346 | 1,725 | 1,597 |
-| `utfpack/lzma-dense` | LZMA | dense | 5,490 | 2,669 | 2,479 |
-
 ## Python
 
-`python/utfpack_pack.py` is in the npm package (`node_modules/utfpack/python/utfpack_pack.py`) and in the repository. It packs data from Python with the standard library only (Python 3.8 or later, no pip packages). It writes the same container, codecs, formats and output text as the Node tool and embeds the six global decoders, so `--emit html` and scene mode work without Node.
+`python/utfpack_pack.py` packs data from Python with the standard library only (Python 3.8 or later, no pip packages). It is a single file with no dependencies. It writes the same container, codecs, formats and output text as the Node tool and embeds the six global decoders, so `--emit html` and scene mode work without Node at run time.
+
+To get the file, copy it from an installed npm package (`node_modules/utfpack/python/utfpack_pack.py`) or from the package tarball:
+
+```sh
+npm pack utfpack                                              # writes utfpack-<version>.tgz
+tar -xzf utfpack-<version>.tgz package/python/utfpack_pack.py # extracts package/python/utfpack_pack.py
+```
+
+Run it as `python3 path/to/utfpack_pack.py …` from any directory, or put it next to your code or on `sys.path` and `import utfpack_pack`.
 
 ```sh
 python3 utfpack_pack.py pack data --base data --emit html -o data.html
@@ -197,6 +249,7 @@ import utfpack_pack as up
 result = up.pack({'a.json': '{"x":1}', 'img.bin': b'\xff\x00\x80'}, served='gzip', emit='html')
 # {'string', 'codec', 'format', 'entry', 'module'}
 page = up.emit(result, 'html')                # <script>decoder</script> + <script>globalThis.utfpackData=…</script>
+open('data.html', 'w', encoding='utf-8').write(page)  # the HTML fragment to paste into a page
 data_tag = up.emit(result, 'html', decoder=False)  # the data script only
 decoder = up.decoder_script(result['entry'])  # decoder text, no <script> tags, no trailing newline
 
