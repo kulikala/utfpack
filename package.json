@@ -51,7 +51,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "test": "npm run build && vitest run",
-    "bench": "npm run build && node scripts/bench.ts",
+    "bench": "npm run build && node scripts/archive-compare.mjs",
     "size": "npm run build && node scripts/size.ts",
     "prepack": "npm run build",
     "compare:datasets": "npm run build && node scripts/dataset-compare.mjs && node scripts/dataset-browser-check.mjs"

@@ -1,153 +1,157 @@
 import { build } from 'esbuild';
-import { gzipSync } from 'node:zlib';
-
-interface InputInfo {
-  bytesInOutput: number;
-}
-
-interface BuildOutcome {
-  text: string;
-  raw: number;
-  gzip: number;
-  inputs: Record<string, InputInfo>;
-}
+import { constants, brotliCompressSync, gzipSync } from 'node:zlib';
+import { DECODER_BYTES } from '../src/pack.ts';
 
 interface Entry {
+  entry: string;
   label: string;
-  source: string;
+  deflate: boolean;
   budget: number;
 }
 
-async function bundle(contents: string): Promise<BuildOutcome> {
+interface Measured {
+  raw: number;
+  gzip: number;
+  brotli: number;
+  inputs: Record<string, { bytesInOutput: number }>;
+}
+
+const entries: Entry[] = [
+  { entry: 'utfpack', label: 'deflate + base91', deflate: true, budget: 1100 },
+  { entry: 'utfpack/base64', label: 'deflate + base64', deflate: true, budget: 800 },
+  { entry: 'utfpack/dense', label: 'deflate + dense', deflate: true, budget: 3300 },
+  { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3600 },
+  { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3300 },
+  { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 5800 },
+];
+
+async function measure(entry: string): Promise<Measured> {
   const result = await build({
-    stdin: { contents, resolveDir: process.cwd() },
+    stdin: {
+      contents: `import{unpack}from"${entry}";export{unpack};`,
+      resolveDir: process.cwd(),
+      sourcefile: 'entry.js',
+      loader: 'js',
+    },
     bundle: true,
     minify: true,
     format: 'esm',
+    platform: 'browser',
     write: false,
     metafile: true,
+    logLevel: 'silent',
   });
 
   const output = result.outputFiles?.[0];
   if (output === undefined) throw new Error('esbuild produced no output');
-  const bytes = Buffer.from(output.text, 'utf8');
+  const bytes = Buffer.from(output.contents);
   const metafile = result.metafile;
   if (metafile === undefined) throw new Error('esbuild produced no metafile');
   const outputMeta = Object.values(metafile.outputs)[0];
 
   return {
-    text: output.text,
     raw: bytes.length,
     gzip: gzipSync(bytes, { level: 9 }).length,
+    brotli: brotliCompressSync(bytes, {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+    }).length,
     inputs: outputMeta?.inputs ?? {},
   };
 }
 
-const entries: Entry[] = [
-  {
-    label: '(a) decode',
-    source: "import { decode } from 'utfpack'; export { decode };",
-    budget: 600,
-  },
-  {
-    label: '(b) decodeJSON',
-    source: "import { decodeJSON } from 'utfpack'; export { decodeJSON };",
-    budget: 600,
-  },
-  {
-    label: '(c) decode (base64)',
-    source: "import { decode } from 'utfpack/base64'; export { decode };",
-    budget: 300,
-  },
-  {
-    label: '(d) decode (dense)',
-    source: "import { decode } from 'utfpack/dense'; export { decode };",
-    budget: 3072,
-  },
-  {
-    label: '(e) decodeSync',
-    source: "import { decodeSync } from 'utfpack/sync'; export { decodeSync };",
-    budget: 4608,
-  },
-  {
-    label: '(f) decode, decodeText, decodeJSON',
-    source:
-      "import { decode, decodeText, decodeJSON } from 'utfpack'; export { decode, decodeText, decodeJSON };",
-    budget: 700,
-  },
-  {
-    label: '(g) decode, decodeText, decodeJSON (dense)',
-    source:
-      "import { decode, decodeText, decodeJSON } from 'utfpack/dense'; export { decode, decodeText, decodeJSON };",
-    budget: 3200,
-  },
-];
-
-interface Check {
-  label: string;
-  inputs: Record<string, InputInfo>;
-  forbidden: readonly string[];
-}
-
-function matching(inputs: Record<string, InputInfo>, patterns: readonly string[]): string[] {
+function matching(
+  inputs: Record<string, { bytesInOutput: number }>,
+  patterns: readonly string[],
+): string[] {
   return Object.keys(inputs).filter((path) =>
     patterns.some((pattern) => path.includes(pattern)),
   );
 }
 
 async function main(): Promise<void> {
-  const outcomes: BuildOutcome[] = [];
-  for (const entry of entries) {
-    outcomes.push(await bundle(entry.source));
-  }
-
-  console.log('## Bundle size');
-  console.log();
-  console.log('| Entry | Raw bytes | gzip -9 | Budget | Result |');
-  console.log('|---|---:|---:|---:|---|');
+  const measured: Measured[] = [];
+  for (const entry of entries) measured.push(await measure(entry.entry));
 
   let failed = false;
+
+  console.log('## Decoder bundle size');
+  console.log();
+  console.log('| Entry | Codec + format | Raw bytes | gzip -9 | brotli 11 | Budget | Result |');
+  console.log('|---|---|---:|---:|---:|---:|---|');
   for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    const outcome = outcomes[i];
-    const pass = outcome.raw <= entry.budget;
+    const entry = entries[i]!;
+    const m = measured[i]!;
+    const pass = m.raw <= entry.budget;
     if (!pass) failed = true;
     console.log(
-      `| ${entry.label} | ${outcome.raw} | ${outcome.gzip} | ${entry.budget} | ${
+      `| ${entry.entry} | ${entry.label} | ${m.raw} | ${m.gzip} | ${m.brotli} | ${entry.budget} | ${
         pass ? 'PASS' : 'FAIL'
       } |`,
     );
   }
   console.log();
 
-  const checks: Check[] = [
-    {
-      label: '(a) no fflate, engine, or frame',
-      inputs: outcomes[0].inputs,
-      forbidden: ['fflate', '/engine', '/frame'],
-    },
-    {
-      label: '(c) no fflate, engine, frame, or base91',
-      inputs: outcomes[2].inputs,
-      forbidden: ['fflate', '/engine', '/frame', '/base91'],
-    },
-    {
-      label: '(d) no fflate or base91',
-      inputs: outcomes[3].inputs,
-      forbidden: ['fflate', '/base91'],
-    },
-  ];
+  console.log('## DECODER_BYTES (src/pack.ts)');
+  console.log();
+  console.log('| Entry | Metric | Measured | DECODER_BYTES | Result |');
+  console.log('|---|---|---:|---:|---|');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const m = measured[i]!;
+    const constant = DECODER_BYTES[entry.entry];
+    const actual = { min: m.raw, gzip: m.gzip, brotli: m.brotli };
+    for (const metric of ['min', 'gzip', 'brotli'] as const) {
+      const expected = constant?.[metric];
+      const pass = expected === actual[metric];
+      if (!pass) failed = true;
+      console.log(
+        `| ${entry.entry} | ${metric} | ${actual[metric]} | ${expected ?? 'missing'} | ${
+          pass ? 'PASS' : 'FAIL'
+        } |`,
+      );
+    }
+    if (
+      constant === undefined ||
+      constant.min !== actual.min ||
+      constant.gzip !== actual.gzip ||
+      constant.brotli !== actual.brotli
+    ) {
+      console.log();
+      console.log(
+        `  correct DECODER_BYTES[${JSON.stringify(entry.entry)}] = { min: ${actual.min}, gzip: ${actual.gzip}, brotli: ${actual.brotli} };`,
+      );
+      console.log();
+    }
+  }
+  console.log();
 
-  console.log('## Checks');
+  console.log('## Import boundary checks');
   console.log();
   console.log('| Check | Measured | Result |');
   console.log('|---|---|---|');
-  for (const check of checks) {
-    const bad = matching(check.inputs, check.forbidden);
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const m = measured[i]!;
+    const forbidden = ['@gfx/zopfli', 'node_modules/lzma', 'lzma-d-min'];
+    const bad = matching(m.inputs, forbidden);
     const clean = bad.length === 0;
     if (!clean) failed = true;
     console.log(
-      `| ${check.label} | ${clean ? 'none' : bad.join(', ')} | ${
+      `| ${entry.entry}: no @gfx/zopfli or npm lzma | ${clean ? 'none' : bad.join(', ')} | ${
+        clean ? 'PASS' : 'FAIL'
+      } |`,
+    );
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (!entry.deflate) continue;
+    const bad = matching(measured[i]!.inputs, ['lzma', 'zopfli']);
+    const clean = bad.length === 0;
+    if (!clean) failed = true;
+    console.log(
+      `| ${entry.entry}: no lzma or zopfli | ${clean ? 'none' : bad.join(', ')} | ${
         clean ? 'PASS' : 'FAIL'
       } |`,
     );

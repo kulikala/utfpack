@@ -32,12 +32,12 @@ export const DECODER_BYTES: Record<
   string,
   { min: number; gzip: number; brotli: number }
 > = {
-  utfpack: { min: 1253, gzip: 724, brotli: 662 },
-  'utfpack/base64': { min: 926, gzip: 538, brotli: 489 },
-  'utfpack/dense': { min: 3897, gzip: 1754, brotli: 1609 },
-  'utfpack/lzma': { min: 3692, gzip: 1871, brotli: 1740 },
-  'utfpack/lzma-base64': { min: 3365, gzip: 1707, brotli: 1584 },
-  'utfpack/lzma-dense': { min: 5873, gzip: 2777, brotli: 2565 },
+  utfpack: { min: 1009, gzip: 607, brotli: 555 },
+  'utfpack/base64': { min: 682, gzip: 428, brotli: 374 },
+  'utfpack/dense': { min: 3154, gzip: 1546, brotli: 1416 },
+  'utfpack/lzma': { min: 3428, gzip: 1745, brotli: 1620 },
+  'utfpack/lzma-base64': { min: 3101, gzip: 1583, brotli: 1476 },
+  'utfpack/lzma-dense': { min: 5610, gzip: 2671, brotli: 2474 },
 };
 
 const require = createRequire(import.meta.url);

@@ -1,1 +1,394 @@
-export {};
+import {
+  brotliCompressSync,
+  constants,
+  gzipSync,
+  inflateRawSync,
+} from 'node:zlib';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { decode91 } from './base91.ts';
+import { unpackContainer } from './container.ts';
+import type { Unpacked } from './container.ts';
+import { decodeBytes } from './engine.ts';
+import { unframe } from './frame.ts';
+import { lzmaDecode } from './lzma.ts';
+import { DECODER_BYTES, pack } from './pack.ts';
+import type { RealCodec, RealFormat, Served } from './pack.ts';
+import { dense } from './profiles.ts';
+
+const ENTRY_NAMES = new Set([
+  'utfpack',
+  'utfpack/base64',
+  'utfpack/dense',
+  'utfpack/lzma',
+  'utfpack/lzma-base64',
+  'utfpack/lzma-dense',
+]);
+
+type Parsed = {
+  positional: string[];
+  values: Map<string, string>;
+  flags: Set<string>;
+};
+
+function usage(): string {
+  return [
+    'usage:',
+    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--string]',
+    '  utfpack unpack <file> -d <dir> [--entry <name>]',
+    '  utfpack stats <paths…> [--base <dir>]',
+  ].join('\n');
+}
+
+function parseArgs(
+  args: string[],
+  valueFlags: ReadonlySet<string>,
+  boolFlags: ReadonlySet<string>,
+): Parsed {
+  const positional: string[] = [];
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq >= 0) {
+        const name = arg.slice(0, eq);
+        if (!valueFlags.has(name)) fail(`unknown option ${name}`);
+        values.set(name, arg.slice(eq + 1));
+        continue;
+      }
+      if (boolFlags.has(arg)) {
+        flags.add(arg);
+        continue;
+      }
+      if (valueFlags.has(arg)) {
+        const value = args[i + 1];
+        if (value === undefined) fail(`${arg} needs a value`);
+        values.set(arg, value);
+        i++;
+        continue;
+      }
+      fail(`unknown option ${arg}`);
+    }
+    if (arg.startsWith('-') && arg !== '-') {
+      const name = arg;
+      if (boolFlags.has(name)) {
+        flags.add(name);
+        continue;
+      }
+      if (valueFlags.has(name)) {
+        const value = args[i + 1];
+        if (value === undefined) fail(`${name} needs a value`);
+        values.set(name, value);
+        i++;
+        continue;
+      }
+      fail(`unknown option ${name}`);
+    }
+    positional.push(arg);
+  }
+
+  return { positional, values, flags };
+}
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function walk(dir: string, out: string[]): void {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    compareStrings(a.name, b.name),
+  );
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) walk(path, out);
+    else if (entry.isFile()) out.push(path);
+  }
+}
+
+interface Collected {
+  name: string;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+function decodeText(data: Uint8Array): string | undefined {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } catch {
+    return undefined;
+  }
+}
+
+function collect(paths: string[], baseOption: string | undefined): Collected[] {
+  if (paths.length === 0) fail('no input paths');
+  const explicitBase = baseOption === undefined ? undefined : resolve(baseOption);
+  const found: Collected[] = [];
+
+  for (const input of paths) {
+    const absolute = resolve(input);
+    if (!existsSync(absolute)) fail(`no such file or directory: ${input}`);
+    const stat = statSync(absolute);
+    const base = explicitBase ?? dirname(absolute);
+    const files: string[] = [];
+    if (stat.isDirectory()) walk(absolute, files);
+    else if (stat.isFile()) files.push(absolute);
+    else fail(`not a regular file or directory: ${input}`);
+
+    for (const file of files) {
+      const name = relative(base, file).split(sep).join('/');
+      if (name === '' || name.startsWith('..' + '/')) {
+        fail(`${file} is outside the base directory`);
+      }
+      found.push({ name, data: new Uint8Array(readFileSync(file)) });
+    }
+  }
+
+  found.sort((a, b) => compareStrings(a.name, b.name));
+  return found;
+}
+
+function asRecord(files: Collected[]): Record<string, Uint8Array> {
+  const record: Record<string, Uint8Array> = {};
+  for (const file of files) record[file.name] = file.data;
+  return record;
+}
+
+function textRecord(files: Collected[]): Record<string, string> | undefined {
+  const record: Record<string, string> = {};
+  for (const file of files) {
+    const text = decodeText(file.data);
+    if (text === undefined) return undefined;
+    record[file.name] = text;
+  }
+  return record;
+}
+
+async function minifiedSizes(source: string): Promise<{ utf8: number; ascii: number }> {
+  const { transformSync } = await import('esbuild');
+  const utf8 = transformSync(source, {
+    minify: true,
+    charset: 'utf8',
+    loader: 'js',
+    format: 'esm',
+  }).code;
+  const ascii = transformSync(source, {
+    minify: true,
+    loader: 'js',
+    format: 'esm',
+  }).code;
+  return {
+    utf8: Buffer.byteLength(utf8, 'utf8'),
+    ascii: Buffer.byteLength(ascii, 'utf8'),
+  };
+}
+
+function asisSource(files: Collected[]): string | undefined {
+  const texts = textRecord(files);
+  if (texts === undefined) return undefined;
+  return `export default ${JSON.stringify(texts)};`;
+}
+
+async function commandPack(args: string[]): Promise<void> {
+  const parsed = parseArgs(
+    args,
+    new Set(['-o', '--base', '--codec', '--format', '--served']),
+    new Set(['--utf8', '--string']),
+  );
+  const codec = (parsed.values.get('--codec') ?? 'auto') as RealCodec | 'auto';
+  const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
+  const served = (parsed.values.get('--served') ?? 'none') as Served;
+  if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
+  if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
+    fail(`unknown format: ${format}`);
+  }
+  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
+
+  const files = collect(parsed.positional, parsed.values.get('--base'));
+  const result = await pack(asRecord(files), {
+    codec,
+    format,
+    served,
+    utf8: parsed.flags.has('--utf8'),
+  });
+
+  const content = parsed.flags.has('--string') ? result.string : result.module;
+  const output = parsed.values.get('-o');
+  if (output === undefined) {
+    process.stdout.write(content);
+  } else {
+    writeFileSync(output, content);
+  }
+
+  const source = asisSource(files);
+  const asis = source === undefined ? 'n/a' : String((await minifiedSizes(source)).utf8);
+  process.stderr.write(
+    `codec=${result.codec} format=${result.format} entry=${result.entry} output=${Buffer.byteLength(content, 'utf8')} as-is=${asis}\n`,
+  );
+}
+
+function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
+  const buffer = Buffer.from(value, 'base64');
+  return new Uint8Array(buffer);
+}
+
+function decodePayload(entry: string, value: string): Uint8Array<ArrayBuffer> {
+  switch (entry) {
+    case 'utfpack':
+      return new Uint8Array(inflateRawSync(decode91(value)));
+    case 'utfpack/base64':
+      return new Uint8Array(inflateRawSync(base64ToBytes(value)));
+    case 'utfpack/dense':
+      return new Uint8Array(inflateRawSync(unframe(decodeBytes(dense, value)).body));
+    case 'utfpack/lzma':
+      return lzmaDecode(decode91(value));
+    case 'utfpack/lzma-base64':
+      return lzmaDecode(base64ToBytes(value));
+    case 'utfpack/lzma-dense':
+      return lzmaDecode(unframe(decodeBytes(dense, value)).body);
+    default:
+      fail(`unknown entry: ${entry}`);
+  }
+}
+
+function safeName(name: string): void {
+  if (name === '' || name.startsWith('/') || isAbsolute(name) || name.includes('\\')) {
+    fail(`unsafe path in archive: ${name}`);
+  }
+  for (const part of name.split('/')) {
+    if (part === '..') fail(`unsafe path in archive: ${name}`);
+  }
+}
+
+const MODULE_RE =
+  /^\s*import\s*\{\s*unpack\s*\}\s*from\s*"([^"]+)"\s*;\s*export\s+default\s+unpack\s*\(\s*("(?:[^"\\]|\\.)*")\s*\)\s*;?\s*$/s;
+
+async function commandUnpack(args: string[]): Promise<void> {
+  const parsed = parseArgs(args, new Set(['-d', '--entry']), new Set());
+  const input = parsed.positional[0];
+  if (input === undefined) fail('unpack needs an input file');
+  if (parsed.positional.length > 1) fail('unpack takes one input file');
+  const outDir = parsed.values.get('-d');
+  if (outDir === undefined) fail('unpack needs -d <dir>');
+
+  const source = readFileSync(input, 'utf8');
+  const match = MODULE_RE.exec(source);
+  let entry: string;
+  let string: string;
+  if (match !== null) {
+    entry = match[1]!;
+    string = JSON.parse(match[2]!) as string;
+  } else {
+    entry = parsed.values.get('--entry') ?? '';
+    if (entry === '') fail('plain string input needs --entry <name>');
+    string = source;
+  }
+  if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
+
+  const decoded: Unpacked = unpackContainer(decodePayload(entry, string));
+  for (const [name, data] of Object.entries(decoded)) {
+    safeName(name);
+    const target = join(outDir, name);
+    mkdirSync(dirname(target), { recursive: true });
+    if (typeof data === 'string') writeFileSync(target, data, 'utf8');
+    else writeFileSync(target, Buffer.from(data));
+  }
+}
+
+async function commandStats(args: string[]): Promise<void> {
+  const parsed = parseArgs(args, new Set(['--base']), new Set());
+  const files = collect(parsed.positional, parsed.values.get('--base'));
+  const record = asRecord(files);
+
+  const codecs: RealCodec[] = ['deflate', 'lzma'];
+  const formats: RealFormat[] = ['base91', 'base64', 'dense'];
+
+  interface Row {
+    label: string;
+    stringBytes: number;
+    decoder: number;
+    total: number;
+    gzip: number;
+    brotli: number;
+  }
+  const rows: Row[] = [];
+
+  for (const codec of codecs) {
+    for (const format of formats) {
+      const result = await pack(record, { codec, format, served: 'none' });
+      const bytes = Buffer.from(result.string, 'utf8');
+      const decoder = DECODER_BYTES[result.entry]?.min;
+      if (decoder === undefined) fail(`no decoder size for ${result.entry}`);
+      rows.push({
+        label: `${codec}/${format}`,
+        stringBytes: bytes.length,
+        decoder,
+        total: bytes.length + decoder,
+        gzip: gzipSync(bytes, { level: 9 }).length,
+        brotli: brotliCompressSync(bytes, {
+          params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+        }).length,
+      });
+    }
+  }
+
+  const source = asisSource(files);
+  const asis = source === undefined ? undefined : await minifiedSizes(source);
+
+  const header = [
+    'Candidate',
+    'String bytes',
+    'Decoder',
+    'Total',
+    'gzip -9',
+    'brotli 11',
+    'as-is utf8',
+    'as-is default',
+  ];
+  console.log(`| ${header.join(' | ')} |`);
+  console.log(`|${header.map(() => '---').join('|')}|`);
+  for (const row of rows) {
+    console.log(
+      `| ${row.label} | ${row.stringBytes} | ${row.decoder} | ${row.total} | ${row.gzip} | ${row.brotli} | - | - |`,
+    );
+  }
+  if (asis === undefined) {
+    console.log(`| as-is | - | - | - | - | - | n/a | n/a |`);
+  } else {
+    console.log(
+      `| as-is | - | - | - | - | - | ${asis.utf8} | ${asis.ascii} |`,
+    );
+  }
+}
+
+async function main(): Promise<void> {
+  const [command, ...args] = process.argv.slice(2);
+  if (command === 'pack') await commandPack(args);
+  else if (command === 'unpack') await commandUnpack(args);
+  else if (command === 'stats') await commandStats(args);
+  else if (command === '--help' || command === '-h' || command === undefined) {
+    process.stdout.write(usage() + '\n');
+  } else fail(`unknown command: ${command}`);
+}
+
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`utfpack: ${message.replace(/^utfpack: /, '')}\n`);
+  process.exitCode = 1;
+});
