@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import {
+  cpSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -45,7 +47,7 @@ const entries = [
 ];
 const names = ['utfpack', 'base64', 'dense', 'lzma', 'lzma-base64', 'lzma-dense'];
 const jsdelivr = `https://cdn.jsdelivr.net/npm/utfpack@${version}`;
-const local = 'http://127.0.0.1:8080/npm/utfpack@0.1.0';
+const local = `http://127.0.0.1:8080/npm/utfpack@${version}`;
 
 const tmpRoots: string[] = [];
 afterAll(() => {
@@ -74,6 +76,39 @@ function sample(): { dir: string; file: string } {
   return { dir, file };
 }
 
+// 10 KB ほどの JSON。単一のデータで、復号器を数えると deflate、数えないと lzma が選ばれる大きさ
+function jsonRecords(): string {
+  const rows = [];
+  let x = 7;
+  for (let i = 0; i < 100; i++) {
+    x = (x * 1103515245 + 12345) & 0x7fffffff;
+    const id = x % 500;
+    rows.push({
+      id: i,
+      name: `user${id}`,
+      email: `user${id}@example.com`,
+      score: (x >> 8) % 100,
+      tags: ['a', 'b', 'c'].slice(0, x % 4),
+    });
+  }
+  return JSON.stringify(rows, null, 1);
+}
+
+// dist の tsc 出力・global だけを写した、cdn の無い一時パッケージ（node_modules は元のものを指す）
+function copyPackage(withScript: boolean): string {
+  const dir = tempDir();
+  cpSync(join(root, 'dist'), join(dir, 'dist'), {
+    recursive: true,
+    filter: (src) => !src.startsWith(join(root, 'dist/cdn')),
+  });
+  cpSync(join(root, 'package.json'), join(dir, 'package.json'));
+  symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'));
+  if (withScript) {
+    cpSync(join(root, 'scripts/build-cdn.mjs'), join(dir, 'scripts/build-cdn.mjs'));
+  }
+  return dir;
+}
+
 describe('build-cdn', () => {
   test('writes the .js, .mjs and sri.json for all six entries', () => {
     expect(readdirSync(join(root, 'dist/cdn')).sort()).toEqual(
@@ -98,6 +133,32 @@ describe('build-cdn', () => {
     }
   });
 
+  test('runs when started through a symlink to the package', () => {
+    const dir = copyPackage(true);
+    const link = join(tempDir(), 'link');
+    symlinkSync(dir, link);
+    const r = spawnSync('node', [join(link, 'scripts/build-cdn.mjs')], { encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(dir, 'dist/cdn/sri.json'), 'utf8')).toBe(
+      readFileSync(join(root, 'dist/cdn/sri.json'), 'utf8'),
+    );
+  }, 60_000);
+
+  test('sri and cdnTag say "run npm run build" when dist/cdn/sri.json is missing', () => {
+    const dir = copyPackage(false);
+    const code =
+      `import { sri, cdnTag } from ${JSON.stringify(join(dir, 'dist/pack.js'))};\n` +
+      `for (const f of [() => sri('utfpack', 'js'), () => cdnTag('utfpack', 'jsdelivr')]) {\n` +
+      `  try { f(); console.log('no error'); } catch (e) { console.log(e.message); }\n` +
+      `}\n`;
+    const r = spawnSync('node', ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim().split('\n')).toEqual([
+      'utfpack: dist/cdn/sri.json not found (run npm run build)',
+      'utfpack: dist/cdn/sri.json not found (run npm run build)',
+    ]);
+  });
+
   test('building twice gives an identical sri.json (and the dist value)', async () => {
     const a = tempDir();
     const b = tempDir();
@@ -119,8 +180,37 @@ describe('cdnBase, cdnUrl, sri, cdnTag, cdnImportMap', () => {
     expect(cdnBase('jsdelivr', '1.2.3')).toBe('https://cdn.jsdelivr.net/npm/utfpack@1.2.3');
     expect(cdnBase('unpkg', '1.2.3')).toBe('https://unpkg.com/utfpack@1.2.3');
     expect(cdnBase('jsdelivr', version)).toBe(jsdelivr);
-    expect(cdnBase(local, '9.9.9')).toBe(local);
+    expect(cdnBase(local, version)).toBe(local);
     expect(cdnBase('https://example.com/a/b', '1')).toBe('https://example.com/a/b');
+    expect(cdnBase('https://example.com:8443/a/b', '1')).toBe('https://example.com:8443/a/b');
+    expect(cdnBase('https://[::1]:8080/x', '1')).toBe('https://[::1]:8080/x');
+    expect(cdnBase('https://example.com/npm/utfpack@1.2.3', '1.2.3')).toBe(
+      'https://example.com/npm/utfpack@1.2.3',
+    );
+    // 版の入らない URL は、どの版の URL でもかまわない（自分のホストの置き方に任せる）
+    expect(cdnBase('https://example.com/vendor/utfpack', '1.2.3')).toBe(
+      'https://example.com/vendor/utfpack',
+    );
+  });
+
+  test('cdnBase requires the installed version in a utfpack@<version> URL', () => {
+    for (const bad of [
+      'https://unpkg.com/utfpack@0.1',
+      'https://unpkg.com/utfpack@latest',
+      'https://unpkg.com/utfpack@1.2.4',
+      'https://unpkg.com/utfpack@',
+      'https://unpkg.com/utfpack@1.2.3-beta.1',
+      'https://cdn.jsdelivr.net/npm/utfpack@1.2/x',
+    ]) {
+      expect(() => cdnBase(bad, '1.2.3'), bad).toThrow(
+        /pin the exact version 1\.2\.3 in the CDN URL/,
+      );
+    }
+    // 既定の版は package.json のもの
+    expect(() => cdnBase('https://unpkg.com/utfpack@0.0.1')).toThrow(
+      new RegExp(`pin the exact version ${version.replaceAll('.', '\\.')} in the CDN URL`),
+    );
+    expect(cdnBase(`https://unpkg.com/utfpack@${version}`)).toBe(`https://unpkg.com/utfpack@${version}`);
   });
 
   test('cdnBase rejects anything else', () => {
@@ -143,6 +233,16 @@ describe('cdnBase, cdnUrl, sri, cdnTag, cdnImportMap', () => {
       'https://example.com/x&y',
       'https://example.com/x\\y',
       'https://例え.jp/x',
+      'https://user:pass@example.com/x',
+      'https://user@example.com/x',
+      'https://@example.com/x',
+      'https://:@example.com/x',
+      'https://:',
+      'https://:80/x',
+      'https://@x',
+      'https://example.com:99999/x',
+      'https://example.com:ab/x',
+      'http://@:/x',
     ]) {
       expect(() => cdnBase(bad, '1'), JSON.stringify(bad)).toThrow(TypeError);
     }
@@ -226,6 +326,31 @@ describe('emit with cdn', () => {
     );
   });
 
+  test('auto selection does not count the decoder when it comes from a CDN', async () => {
+    const data = { 'a.json': jsonRecords() };
+    const inline = await pack(data, { emit: 'html' });
+    const cdn = await pack(data, { emit: 'html', cdn: true });
+    // the decoder on the page makes deflate (small decoder) the smaller page;
+    // without it only the data string counts and lzma wins
+    expect(inline.codec).toBe('deflate');
+    expect(cdn.codec).toBe('lzma');
+    expect(cdn.string.length).toBeLessThan(inline.string.length);
+    const module = await pack(data, { emit: 'module', cdn: true });
+    expect(module.codec).toBe('lzma');
+    expect((await pack(data)).codec).toBe('deflate');
+    // the page that is emitted is the smaller one
+    const withCdn = await emit(cdn, 'html', { cdn: local });
+    const withoutCdn = await emit(inline, 'html');
+    expect(Buffer.byteLength(withCdn)).toBeLessThan(Buffer.byteLength(withoutCdn));
+    await expect(pack(data, { cdn: 'yes' as unknown as boolean })).rejects.toThrow(TypeError);
+  });
+
+  test('scenes: auto selection does not count the decoder with a CDN', async () => {
+    const scenes = { one: { 'a.json': jsonRecords() } };
+    expect((await packScenes(scenes, { emit: 'html' })).codec).toBe('deflate');
+    expect((await packScenes(scenes, { emit: 'html', cdn: true })).codec).toBe('lzma');
+  });
+
   test('scenes: the tag, then one script per scene', async () => {
     const scenes = await packScenes({
       one: { 'a.txt': 'one' },
@@ -255,7 +380,12 @@ describe('CLI', () => {
     const { file } = sample();
     const r = cli(['pack', file, '--emit', 'html', '--cdn', local]);
     expect(r.status, r.stderr).toBe(0);
-    expect(r.stdout).toMatch(/^<script src="http:\/\/127\.0\.0\.1:8080\/npm\/utfpack@0\.1\.0\/dist\/cdn\/[a-z0-9-]+\.js" integrity="sha384-[^"]+" crossorigin="anonymous"><\/script>\n<script>globalThis\.utfpackData=utfpack\.unpack\(".*"\);<\/script>\n$/s);
+    expect(r.stdout).toMatch(
+      new RegExp(
+        `^<script src="http://127\\.0\\.0\\.1:8080/npm/utfpack@${version.replaceAll('.', '\\.')}/dist/cdn/[a-z0-9-]+\\.js" integrity="sha384-[^"]+" crossorigin="anonymous"></script>\n<script>globalThis\\.utfpackData=utfpack\\.unpack\\(".*"\\);</script>\n$`,
+        's',
+      ),
+    );
     expect(r.stdout).not.toContain('var utfpack=');
   });
 
@@ -285,15 +415,63 @@ describe('CLI', () => {
     }
   });
 
+  test('pack --cdn chooses by the data string alone (the decoder is not on the page)', () => {
+    const dir = tempDir();
+    const file = join(dir, 'a.json');
+    writeFileSync(file, jsonRecords());
+    const inline = cli(['pack', file, '--emit', 'html']);
+    expect(inline.status, inline.stderr).toBe(0);
+    expect(inline.stderr).toMatch(/codec=deflate /);
+    for (const emitMode of ['html', 'module']) {
+      const r = cli(['pack', file, '--emit', emitMode, '--cdn', local]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr, emitMode).toMatch(/codec=lzma /);
+      expect(r.stdout, emitMode).toContain('/dist/cdn/lzma.');
+    }
+    const scenes = cli(['pack', '--scene', `one=${file}`, '--cdn', local]);
+    expect(scenes.status, scenes.stderr).toBe(0);
+    expect(scenes.stderr).toMatch(/codec=lzma .*decoder=0 /);
+  });
+
+  test('pack --cdn rejects an unpinned version and an unusable URL', () => {
+    const { file } = sample();
+    for (const base of [
+      'https://unpkg.com/utfpack@0.0.1',
+      'https://unpkg.com/utfpack@latest',
+      'https://unpkg.com/utfpack@0.1',
+      'https://user:pass@x.test/npm',
+      'https://@x.test/npm',
+      'https://:',
+      'https://x.test:99999/npm',
+    ]) {
+      for (const args of [
+        ['pack', file, '--emit', 'html', '--cdn', base],
+        ['pack', file, '--cdn', base],
+        ['cdn', '--entry', 'utfpack', '--base', base],
+      ]) {
+        const r = cli(args);
+        expect(r.status, `${args.join(' ')}`).toBe(1);
+        expect(r.stdout).toBe('');
+        expect(r.stderr).toMatch(/^utfpack: /);
+      }
+    }
+    const pin = cli(['pack', file, '--cdn', 'https://unpkg.com/utfpack@0.0.1']);
+    expect(pin.stderr).toContain(`pin the exact version ${version} in the CDN URL`);
+    const pinned = cli(['pack', file, '--emit', 'html', '--cdn', `https://unpkg.com/utfpack@${version}`]);
+    expect(pinned.status, pinned.stderr).toBe(0);
+  });
+
   test('pack --csp prints one sha256 per inline script to stderr', () => {
     const { file } = sample();
-    const plain = cli(['pack', file, '--emit', 'html', '--csp']);
+    // the codec and format are fixed so that the data script is the same with and without --cdn
+    const fixed = ['--codec', 'deflate', '--format', 'base64'];
+    const plain = cli(['pack', file, '--emit', 'html', '--csp', ...fixed]);
     expect(plain.status, plain.stderr).toBe(0);
     const lines = plain.stderr.split('\n').filter((l) => l.startsWith("'sha256-"));
     expect(lines).toEqual(cspHashes(plain.stdout));
     expect(lines).toHaveLength(2);
 
-    const cdn = cli(['pack', file, '--emit', 'html', '--cdn', local, '--csp']);
+    const cdn = cli(['pack', file, '--emit', 'html', '--cdn', local, '--csp', ...fixed]);
     expect(cdn.status, cdn.stderr).toBe(0);
     const cdnLines = cdn.stderr.split('\n').filter((l) => l.startsWith("'sha256-"));
     expect(cdnLines).toHaveLength(1);
@@ -431,6 +609,51 @@ describe('Python', () => {
     expect(r.stdout.match(/<script>/g)).toHaveLength(2);
   });
 
+  test('--cdn chooses by the data string alone (the decoder is not on the page)', () => {
+    const dir = tempDir();
+    const file = join(dir, 'a.json');
+    writeFileSync(file, jsonRecords());
+    const r = python(['pack', file, '--emit', 'html', '--cdn', local]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toMatch(/codec=lzma /);
+    expect(r.stdout).toContain('/dist/cdn/lzma.js');
+    const scenes = python(['pack', '--scene', `one=${file}`, '--cdn', local]);
+    expect(scenes.status, scenes.stderr).toBe(0);
+    expect(scenes.stderr).toMatch(/codec=lzma .*decoder=0 /);
+    const code =
+      'import sys\n' +
+      'sys.path.insert(0, sys.argv[1])\n' +
+      'import utfpack_pack as u\n' +
+      'data = {"a.json": open(sys.argv[2], encoding="utf-8").read()}\n' +
+      'print(u.pack(data, emit="html", cdn=True)["codec"], u.pack_scenes({"one": data}, emit="html", cdn=True)["codec"])\n';
+    const direct = spawnSync('python3', ['-I', '-S', '-c', code, join(root, 'python'), file], {
+      encoding: 'utf8',
+    });
+    expect(direct.status, direct.stderr).toBe(0);
+    expect(direct.stdout.trim()).toBe('lzma lzma');
+  });
+
+  test('--cdn rejects an unpinned version and an unusable URL', () => {
+    const { file } = sample();
+    for (const base of [
+      'https://unpkg.com/utfpack@0.0.1',
+      'https://unpkg.com/utfpack@latest',
+      'https://user:pass@x.test/npm',
+      'https://@x.test/npm',
+      'https://:',
+      'https://x.test:99999/npm',
+    ]) {
+      const r = python(['pack', file, '--emit', 'html', '--cdn', base]);
+      expect(r.status, base).toBe(1);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toMatch(/^utfpack: /);
+    }
+    const pin = python(['pack', file, '--emit', 'html', '--cdn', 'https://unpkg.com/utfpack@0.0.1']);
+    expect(pin.stderr).toContain(`pin the exact version ${version} in the CDN URL`);
+    const pinned = python(['pack', file, '--emit', 'html', '--cdn', `https://unpkg.com/utfpack@${version}`]);
+    expect(pinned.status, pinned.stderr).toBe(0);
+  });
+
   test('module and script output with --cdn, a bad base and --csp on non-html are errors', () => {
     const { file } = sample();
     for (const args of [
@@ -455,8 +678,17 @@ describe('Python', () => {
       'cdnjs', 'ftp://example.com/x', 'https://example.com/', 'https://', 'https:///x',
       'https://example.com/x y', 'https://example.com/x"y', 'https://example.com/<x>',
       'https://example.com/x?y=1', 'https://example.com/x#y', 'https://例え.jp/x',
+      'https://user:pass@example.com/x', 'https://user@example.com/x',
+      'https://@example.com/x', 'https://:@example.com/x', 'https://:',
+      'https://@x', 'https://example.com:99999/x', 'https://example.com:ab/x',
+      'https://unpkg.com/utfpack@0.0.1', 'https://unpkg.com/utfpack@latest',
+      'https://unpkg.com/utfpack@', `https://unpkg.com/utfpack@${version}-beta.1`,
     ];
-    const good = [local, 'https://example.com/a/b', 'jsdelivr', 'unpkg'];
+    const good = [
+      local, 'https://example.com/a/b', 'https://example.com:8443/a/b',
+      'https://[::1]:8080/x', 'https://example.com/vendor/utfpack',
+      `https://unpkg.com/utfpack@${version}`, 'jsdelivr', 'unpkg',
+    ];
     const code =
       'import sys, json\n' +
       'sys.path.insert(0, sys.argv[1])\n' +

@@ -26,6 +26,12 @@ export interface PackOptions {
    * page); 'module' (default) and 'string' use DECODER_BYTES.
    */
   emit?: EmitMode;
+  /**
+   * The decoder is loaded from a CDN (emit 'html' or 'module' with `cdn`), so
+   * the page does not carry it: auto selection counts the decoder as 0 bytes and
+   * compares only the size of the data strings.
+   */
+  cdn?: boolean;
 }
 
 export interface PackResult {
@@ -193,9 +199,38 @@ export function cdnBase(base: string, version: string = readPackageVersion()): s
   }
   if (base === 'jsdelivr') return `https://cdn.jsdelivr.net/npm/utfpack@${version}`;
   if (base === 'unpkg') return `https://unpkg.com/utfpack@${version}`;
-  if (!CDN_URL.test(base) || base.endsWith('/')) {
+  const invalid = (): never => {
     throw new TypeError(
       `utfpack: cdn base must be jsdelivr, unpkg or an http(s) URL without a trailing slash: ${base}`,
+    );
+  };
+  if (!CDN_URL.test(base) || base.endsWith('/')) invalid();
+  // 文字集合を通った値を URL として組み直し、ホストがあり、資格情報・query・fragment が
+  // 無いことを確かめる（`https://user:pass@host`・`https://:`・`https://@host` を拒否する）
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    return invalid();
+  }
+  const authority = /^https?:\/\/([^/]*)/.exec(base)![1]!;
+  if (
+    (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+    url.hostname === '' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    authority.includes('@') ||
+    url.search !== '' ||
+    url.hash !== ''
+  ) {
+    invalid();
+  }
+  // integrity（dist/cdn/sri.json）はインストール済みの版のもの。版の入った URL は
+  // その版そのものでなければ、CDN が別のバイト列を返してページが壊れる
+  const pinned = /(?:^|\/)utfpack@([^/]*)/.exec(url.pathname);
+  if (pinned !== null && pinned[1] !== version) {
+    throw new TypeError(
+      `utfpack: pin the exact version ${version} in the CDN URL (the integrity values belong to utfpack@${version}): ${base}`,
     );
   }
   return base;
@@ -226,9 +261,7 @@ function readSriTable(): Record<string, string> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
-  throw new TypeError(
-    'utfpack: dist/cdn/sri.json not found (npm run build writes dist/cdn)',
-  );
+  throw new TypeError('utfpack: dist/cdn/sri.json not found (run npm run build)');
 }
 
 /** The `sha384-<base64>` integrity value of a CDN file (from dist/cdn/sri.json). */
@@ -316,6 +349,8 @@ function compressedBytes(data: Uint8Array, served: Served): number {
   }).length;
 }
 
+const NO_DECODER = { min: 0, gzip: 0, brotli: 0 };
+
 export function estimate(
   s: string,
   entry: string,
@@ -324,9 +359,10 @@ export function estimate(
     string,
     { min: number; gzip: number; brotli: number }
   > = DECODER_BYTES,
+  decoderOnPage = true,
 ): number {
   const bytes = new TextEncoder().encode(s);
-  const decoder = decoders[entry]!;
+  const decoder = decoderOnPage ? decoders[entry]! : NO_DECODER;
   if (served === 'none') return bytes.length + decoder.min;
   if (served === 'gzip') return compressedBytes(bytes, 'gzip') + decoder.gzip;
   return compressedBytes(bytes, 'brotli') + decoder.brotli;
@@ -336,7 +372,8 @@ function stringCost(s: string, served: Served): number {
   return compressedBytes(new TextEncoder().encode(s), served);
 }
 
-function decoderBytesOf(entry: string, served: Served): number {
+function decoderBytesOf(entry: string, served: Served, onPage = true): number {
+  if (!onPage) return 0;
   const decoder = GLOBAL_DECODER_BYTES[entry];
   if (decoder === undefined) {
     throw new TypeError(`utfpack: no decoder size for ${entry}`);
@@ -407,6 +444,9 @@ function validateOptions(opts: PackOptions): void {
   ) {
     throw new TypeError(`utfpack: unknown emit mode: ${String(opts.emit)}`);
   }
+  if (opts.cdn !== undefined && typeof opts.cdn !== 'boolean') {
+    throw new TypeError('utfpack: cdn must be a boolean');
+  }
 }
 
 export async function pack(
@@ -462,7 +502,7 @@ export async function pack(
       if (format === 'dense' && !allowDense) continue;
       const entry = entryOf(codec, format);
       const string = encodeFormat(data, format);
-      const size = estimate(string, entry, served, decoders);
+      const size = estimate(string, entry, served, decoders, opts.cdn !== true);
       if (best === undefined || size < best.size) {
         best = { codec, format, entry, string, size };
       }
@@ -669,7 +709,7 @@ export async function packScenes(
       if (format === 'dense' && !allowDense) continue;
       const entry = entryOf(codec, format);
       const strings = data.map((d) => encodeFormat(d, format));
-      let size = decoderBytesOf(entry, served);
+      let size = decoderBytesOf(entry, served, opts.cdn !== true);
       for (const string of strings) size += stringCost(string, served);
       if (best === undefined || size < best.size) {
         best = { codec, format, entry, strings, size };

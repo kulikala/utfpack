@@ -222,6 +222,111 @@ npx utfpack pack --scene sceneC=dirC --codec lzma --format base91 --no-decoder -
 
 All scenes of a page use the same codec and format, because there is one decoder per codec and format. Loading two decoders replaces the global `utfpack`; give them different names with `--global` (`decoder --global lib2` and `pack … --global lib2`) to use both.
 
+## Serving the decoder from a CDN
+
+The decoder can come from a CDN instead of the page. The package ships prebuilt files under `dist/cdn/`: `<name>.js` (the global decoder, classic script) and `<name>.mjs` (a single-file ES module with no relative imports, minified) for the six names `utfpack`, `base64`, `dense`, `lzma`, `lzma-base64` and `lzma-dense`, and `sri.json` with the SHA-384 integrity value (`sha384-<base64>`) of every file. `package.json` points the `unpkg` and `jsdelivr` fields at `dist/cdn/utfpack.js`.
+
+`--cdn` takes `jsdelivr`, `unpkg` or an `http(s)` base URL without a trailing slash. The two short names resolve to the installed version, `https://cdn.jsdelivr.net/npm/utfpack@0.1.0` and `https://unpkg.com/utfpack@0.1.0`. Use an `https` base: a page served over `https` blocks `http` subresources as mixed content, so an `http` base works only for local testing (a loopback address is exempt). A base is checked as a URL: it needs a host and cannot carry a user name, a password, a query or a fragment.
+
+The integrity values in `dist/cdn/sri.json` belong to the installed version. A base that contains `utfpack@<version>` must therefore name exactly the installed version; `@0.1`, `@latest` or any other version is an error (`pin the exact version 0.1.0 in the CDN URL`), because a CDN that resolves it to different bytes would break the page. The short names already pin it. Exact version URLs are also the ones both CDNs serve with a one-year immutable cache (jsDelivr caches a version-range URL such as `@0.1` for 7 days). A version that is not published yet answers 404 on the CDN.
+
+With `--cdn` the page does not carry the decoder, so the automatic choice of codec and format ignores the decoder size and compares only the data strings. A small single data set can then get `lzma` where the same data with an inline decoder gets `deflate` (the `lzma` decoder is about 2.5 KB larger). The summary line shows `decoder=0` in scene mode.
+
+Three forms, with the output of the commands shown. The data of these examples is `a.json` and `b.txt` in `data/`. Without `--cdn` `pack` chooses `utfpack/base64` (the smallest page with the inline decoder); with `--cdn` it chooses `utfpack` (base91), the shortest data string.
+
+**1. Classic script tag with integrity.** `--emit html --cdn` writes a `<script src integrity crossorigin>` tag in place of the inline decoder, followed by the inline data scripts:
+
+```sh
+npx utfpack pack data --base data --emit html --cdn jsdelivr -o data.html
+```
+
+```html
+<script src="https://cdn.jsdelivr.net/npm/utfpack@0.1.0/dist/cdn/utfpack.js" integrity="sha384-tVMxIVoM0KAMfWoPOSZZEu56jvo7b3zh853TCS1CZKcpzPSjtDsq/SHWM388p+bd" crossorigin="anonymous"></script>
+<script>globalThis.utfpackData=utfpack.unpack("e'['@WdsSu*Zv:G0C9md{_g$BA0b$*2lR=b  ");</script>
+```
+
+Scene mode takes `--cdn` in the same way (one tag, then one data script per scene). `--cdn` needs `--emit html` or `module` (`--emit script` is an error: a classic script cannot load another script synchronously) and cannot be combined with `--no-decoder` or `--global`, because the CDN file defines `utfpack`.
+
+**2. ES module import from the CDN.** The module output with `--cdn` imports the `.mjs` file by URL, so a page without a bundler needs no import map:
+
+```sh
+npx utfpack pack data --base data --cdn jsdelivr -o data.js
+```
+
+```js
+import{unpack}from"https://cdn.jsdelivr.net/npm/utfpack@0.1.0/dist/cdn/utfpack.mjs";export default unpack("e'['@WdsSu*Zv:G0C9md{_g$BA0b$*2lR=b  ");
+```
+
+An `import` statement cannot carry an integrity value, so this form has no SRI check. Use form 3 when the page needs one.
+
+**3. Import map with integrity.** The default module output stays as it is (`import{unpack}from"utfpack/base64"`), and the page maps the bare name to the CDN file and lists its integrity value:
+
+```sh
+npx utfpack cdn --entry utfpack/base64 --emit importmap
+```
+
+```html
+<script type="importmap">{"imports":{"utfpack/base64":"https://cdn.jsdelivr.net/npm/utfpack@0.1.0/dist/cdn/base64.mjs"},"integrity":{"https://cdn.jsdelivr.net/npm/utfpack@0.1.0/dist/cdn/base64.mjs":"sha384-0IBL8xvo4m23gfrQHBb5bnWfA8AEdpgw8jNOLixERrNcSXugA4RZ13J3EnpFA59z"}}</script>
+```
+
+Put the import map before every module script of the page. `--entry` is given once per entry (the entry that `pack` prints on stderr); several `--entry` options write one map for all of them.
+
+Browser support, from @mdn/browser-compat-data 8.1.8:
+
+| Feature | Chrome | Firefox | Safari |
+| --- | --- | --- | --- |
+| `integrity` on `<script>` (form 1) | 45 | 43 | 11.1 |
+| `integrity` in an import map (form 3) | 127 | 138 | 18 |
+
+`utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs]` writes the pieces separately: `tag` is the script tag of form 1 (default), `importmap` the map of form 3, `url` the file's URL and `sri` its integrity value.
+
+### Requirements
+
+- The CDN sends `Access-Control-Allow-Origin`. A script with `integrity` is checked only when it is fetched with CORS (hence `crossorigin="anonymous"`), and a module import is always a CORS fetch. jsDelivr and unpkg send the header for version-pinned URLs (measured 2026-11-07), together with `Cross-Origin-Resource-Policy: cross-origin` and a one-year immutable cache.
+- A page with `Cross-Origin-Embedder-Policy: require-corp` loads the decoder through the CORS request alone.
+- A page with a Content Security Policy allows the CDN in `script-src`, and the inline data scripts need hashes too. `--csp` (with `--emit html`) prints the `'sha256-…'` source expressions of the inline data scripts only; it does not cover the CDN `<script src integrity>` tag. A policy made of hashes alone (no `'strict-dynamic'`) therefore also needs either the CDN origin or the decoder's own hash, `'sha384-…'` (the value of `utfpack cdn --entry <entry> --emit sri`, for example `'sha384-tVMxIVoM…'`), in `script-src`. `--csp` prints the hashes on stderr, one per line, after the usual summary line:
+
+  ```sh
+  npx utfpack pack data --base data --emit html --cdn jsdelivr --csp -o data.html
+  ```
+
+  ```
+  'sha256-z579Le8L3oposnoPaEZXZbn/lKDmnfu3VhXvwjWdrMo='
+  ```
+
+  ```
+  Content-Security-Policy: script-src 'self' https://cdn.jsdelivr.net 'sha256-z579Le8L3oposnoPaEZXZbn/lKDmnfu3VhXvwjWdrMo='
+  ```
+
+  Without `--cdn`, the decoder is an inline script as well and `--csp` prints its hash first.
+
+### Verification
+
+`test/cdn-browser.test.ts` runs the 13 cases in Chrome 156.0.8078.80. A second local origin plays the CDN and sends the headers measured on jsDelivr (CORS, CORP, nosniff, immutable cache, brotli). The real CDN URLs are not tested because the package is not published. Every case below passes.
+
+| Case | Result |
+| --- | --- |
+| a. classic tag and inline scene scripts over http, six entries | all six decode both scenes |
+| b. the same page opened from `file://` | all six decode (the CDN is on http with CORS) |
+| c1. ES module import from the CDN `.mjs`, http, six entries | all six decode |
+| c2. ES module import from a `file://` page | an inline module decodes; importing a local `./data.mjs` from `file://` is blocked by Chrome |
+| d. import map with integrity and the default module output, six entries | all six bare names resolve to the CDN `.mjs` |
+| e1. classic decoder with a changed byte | not executed, error event on the script, `Failed to find a valid digest in the 'integrity' attribute` |
+| e2. `.mjs` with a changed byte under import map integrity | the import is rejected with the same message |
+| e3. the same changed `.mjs` imported directly, without integrity (form 2) | runs and decodes, so e2 was stopped by integrity |
+| f. CDN without `Access-Control-Allow-Origin` | the classic tag with `crossorigin` and the module import both fail with a CORS error |
+| g1. COEP `require-corp` and COOP `same-origin`, CDN sends CORP | `crossOriginIsolated` is true and both scenes decode |
+| g2. COEP `require-corp`, CDN without CORP | both scenes decode (a CORS request is exempt from the CORP check) |
+| h1. CSP `script-src` with the CDN origin and the `--csp` hashes | scenes decode with no violation; without the hashes the inline data scripts are blocked |
+| h2. CSP with the inline decoder hashed too (no `--cdn`) | three hashes (decoder and two scenes) are enough |
+
+### Trade-offs
+
+- Browsers partition the HTTP cache by top-level site, so a CDN copy of the decoder is not shared between different sites. The gain is reuse across the pages of one site and a nearby edge server.
+- For a single page, an inline decoder of 1 to 3.6 KB can be faster than a new connection (DNS, TCP, TLS) to the CDN.
+- A `file://` page needs network access to reach the CDN.
+- A `file://` page cannot import a local `./data.mjs`: Chrome blocks it. In a `file://` page use the classic form (form 1) or put the module inline in a `<script type="module">`.
+
 ## Python
 
 `python/utfpack_pack.py` packs data from Python with the standard library only (Python 3.8 or later, no pip packages). It is a single file with no dependencies. It writes the same container, codecs, formats and output text as the Node tool and embeds the six global decoders, so `--emit html` and scene mode work without Node at run time.
@@ -239,6 +344,7 @@ Run it as `python3 path/to/utfpack_pack.py …` from any directory, or put it ne
 python3 utfpack_pack.py pack data --base data --emit html -o data.html
 python3 utfpack_pack.py pack --scene a=dir1 --scene b=dir2 --emit html -o scenes.html
 python3 utfpack_pack.py decoder --entry utfpack/lzma --emit html -o decoder.html
+python3 utfpack_pack.py pack data --base data --emit html --cdn jsdelivr --csp -o data.html   # decoder from the CDN (see Serving the decoder from a CDN)
 ```
 
 The options are those of `utfpack pack` and `utfpack decoder` (see CLI). The API:
@@ -255,9 +361,12 @@ decoder = up.decoder_script(result['entry'])  # decoder text, no <script> tags, 
 
 scenes = up.pack_scenes({'a': {'x.txt': '1'}, 'b': {'y.txt': '2'}})
 page = up.emit_scenes(scenes, 'html')         # decoder + one script per scene
+
+cdn_page = up.emit(result, 'html', cdn='jsdelivr')  # <script src integrity crossorigin> + data script
+hashes = up.csp_hashes(cdn_page)              # ["'sha256-…'"] for each inline script
 ```
 
-- `pack(files, codec='auto', format='auto', served='none', utf8=False, emit='module')` and `pack_scenes(scenes, …)` take the options of the Node API. `emit` is the mode the result will be rendered in; `'script'` and `'html'` choose among the candidates with the global decoder sizes.
+- `pack(files, codec='auto', format='auto', served='none', utf8=False, emit='module')` and `pack_scenes(scenes, …)` take the options of the Node API. `emit` is the mode the result will be rendered in; `'script'` and `'html'` choose among the candidates with the global decoder sizes. `cdn=True` (the decoder is loaded from a CDN) counts the decoder as 0 bytes; the CLI passes it whenever `--cdn` is given.
 - `emit(result, mode, name='utfpackData', global_name='utfpack', sync=False, decoder=True)`; `mode` is `'module'`, `'string'`, `'script'` or `'html'`. `'script'` and `'html'` return the global decoder followed by the data script; `decoder=False` returns the data script only.
 - `emit_scenes(result, mode, global_name='utfpack', sync=False, decoder=True)`; `mode` is `'script'` or `'html'`.
 - `decoder_script(entry, global_name='utfpack')`.
@@ -389,6 +498,7 @@ With no options, `pack` assumes the file is served uncompressed. It compares eve
 
   In a single HTML page, `--emit html --sync` produces a script whose global is already the record (see Single HTML page).
 - `--format base91`, `base64` or `dense`: fix the encoding. An explicit `dense` is used even without `--utf8`.
+- `--cdn jsdelivr|unpkg|<url>` (and `cdn=` in `emit` and `emit_scenes`) writes the classic decoder tag with its SHA-384 integrity value, computed from the embedded decoder with `hashlib` (it equals the value in `dist/cdn/sri.json`), for `--emit html` and scene mode. There is no module output with `--cdn`, because the Python file embeds no `.mjs`; use the Node tool for forms 2 and 3. `--csp` (`csp_hashes`) prints the sha256 hashes of the inline scripts. Python has no `cdn` command; `cdn_base`, `cdn_url` and `cdn_tag` are the helpers.
 
 ## CLI
 
@@ -396,9 +506,12 @@ With no options, `pack` assumes the file is served uncompressed. It compares eve
 utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma]
              [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8]
              [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder]
+             [--cdn jsdelivr|unpkg|<url>] [--csp]
 utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html]
-             [--global <ident>] [--sync] [--no-decoder] [--codec …] [--format …] [--served …] [--utf8]
+             [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp]
+             [--codec …] [--format …] [--served …] [--utf8]
 utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]
+utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs]
 utfpack unpack <file> -d <dir> [--entry <name>]
 utfpack stats <paths…> [--base <dir>]
 ```
@@ -416,9 +529,13 @@ utfpack stats <paths…> [--base <dir>]
 - `--global <ident>`: the global of the decoder that the data script calls (default `utfpack`; `decoder --global` renames the decoder the same way).
 - `--sync`: call `unpackSync` instead of `unpack` (`script` and `html` output; LZMA only).
 - `--no-decoder`: leave the decoder out of `script` and `html` output. It is an error with `module` and `string`.
+- `--cdn <base>`: load the decoder from a CDN (see Serving the decoder from a CDN). `jsdelivr` and `unpkg` resolve to the installed version; any other value is an `http(s)` base URL without a trailing slash, a host, credentials, query or fragment (a `utfpack@<version>` in it must be the installed version). With `--cdn` the automatic choice does not count the decoder size. With `--emit html` (and in scene mode) the decoder is a `<script src integrity crossorigin>` tag; with `--emit module` the module imports the `.mjs` by URL. It is an error with `script` and `string`, with `--no-decoder` and with `--global`.
+- `--csp`: with `--emit html`, print the `'sha256-…'` hash of each inline script on stderr after the summary line, for a `script-src` directive. It is an error with other emit modes.
 
 `--name`, `--global` and scene names must be JS identifiers outside the list in Single HTML page, and a scene name or `--name` must differ from `--global`. The error names the identifier.
 - `--scene <name>=<path>`: one scene; give it two or more times. Scene mode writes the decoder followed by one script per scene (see Multiple scenes), takes `--emit script|html` (default `html`), and cannot be combined with input paths, `--base`, `--name` or `--string`. A scene without files is an error.
+
+`cdn` prints a piece of the CDN setup for one entry (`--entry` is repeated for `--emit importmap` only): `--emit tag` (default) is the `<script src integrity crossorigin>` tag of the classic file, `importmap` is the import map with integrity for the `.mjs` files, `url` is the URL of one file and `sri` its `sha384-…` value. `--base` is `jsdelivr` (default), `unpkg` or a URL; `--kind js|mjs` picks the classic or module file for `url` and `sri` (`tag` is always `.js` and `importmap` always `.mjs`).
 
 `decoder` writes the global-version decoder for one entry (one of the six entries above): `script` (default) is the decoder followed by a newline, `html` wraps it in `<script>` tags. `--global` renames the decoder's global.
 
@@ -448,6 +565,7 @@ pack(
     served?: 'none' | 'gzip' | 'brotli';             // default 'none'
     utf8?: boolean;                                  // default false; allows dense in 'auto'
     emit?: 'module' | 'string' | 'script' | 'html';  // default 'module'; 'script' and 'html' compare with GLOBAL_DECODER_BYTES
+    cdn?: boolean;                                   // default false; true counts the decoder as 0 bytes (it comes from a CDN)
   },
 ): Promise<{
   string: string;   // the encoded string
@@ -464,7 +582,7 @@ The same module writes the script and HTML forms and packs scenes:
 
 ```ts
 emit(result, mode: 'module' | 'string' | 'script' | 'html',
-     opts?: { name?: string; global?: string; sync?: boolean; decoder?: boolean }): Promise<string>
+     opts?: { name?: string; global?: string; sync?: boolean; decoder?: boolean; cdn?: string }): Promise<string>
 
 packScenes(
   scenes: Record<string, Record<string, string | Uint8Array>>, // scene name -> files
@@ -472,7 +590,7 @@ packScenes(
 ): Promise<{ codec; format; entry; strings: Record<string, string> }>
 
 emitScenes(result, mode: 'script' | 'html',
-           opts?: { global?: string; sync?: boolean; decoder?: boolean }): Promise<string>
+           opts?: { global?: string; sync?: boolean; decoder?: boolean; cdn?: string }): Promise<string>
 
 decoderScript(entry: string, opts?: { global?: string }): Promise<string> // no trailing newline
 ```
@@ -486,6 +604,19 @@ const dataOnly = await emit(result, 'html', { decoder: false }); // data script 
 ```
 
 `emit` with `module` or `string` returns the result as it is. With `script` or `html` it returns the global decoder of `result.entry` followed by the data script (`decoder: false` leaves the decoder out); pass `emit: 'script'` or `'html'` to `pack` so that the candidates are compared with the sizes of the decoder that goes into the page. `emitScenes` writes the decoder (unless `decoder: false`) and one script per scene. `name`, `global` and scene names follow the name rules of Single HTML page (`checkIdentifier` and `RESERVED_NAMES` are exported); `sync` needs the LZMA codec and applies to `script` and `html`. `packScenes` rejects a scene without files.
+
+`cdn` takes `'jsdelivr'`, `'unpkg'` or a URL (see Serving the decoder from a CDN). `emit(result, 'html', { cdn })` and `emitScenes(result, 'html', { cdn })` put the `<script src integrity crossorigin>` tag where the decoder would be; `emit(result, 'module', { cdn })` returns a module that imports the `.mjs` from the CDN. Other modes, `decoder: false` and a `global` other than `utfpack` throw a `TypeError` with `cdn`. `utfpack/pack` also exports the pieces:
+
+```js
+import { cdnBase, cdnUrl, sri, cdnTag, cdnImportMap, cspHashes } from 'utfpack/pack';
+
+cdnBase('jsdelivr');                        // 'https://cdn.jsdelivr.net/npm/utfpack@0.1.0'
+cdnUrl('jsdelivr', 'utfpack/lzma', 'mjs');  // base + '/dist/cdn/lzma.mjs' ('js' for the classic file)
+sri('utfpack/lzma', 'mjs');                 // 'sha384-…' from dist/cdn/sri.json
+cdnTag('utfpack/lzma', 'jsdelivr');         // the script tag of form 1
+cdnImportMap(['utfpack/lzma'], 'jsdelivr'); // the import map of form 3
+cspHashes(html);                            // ["'sha256-…'", …] for the inline <script> elements of html
+```
 
 ## Browser API
 

@@ -377,6 +377,7 @@ async function commandPackScenes(
     served,
     utf8: parsed.flags.has('--utf8'),
     emit: emitValue,
+    cdn: cdn !== undefined,
   });
   const withDecoder = !parsed.flags.has('--no-decoder');
   const sync = parsed.flags.has('--sync');
@@ -466,6 +467,7 @@ async function commandPack(args: string[]): Promise<void> {
     served,
     utf8: parsed.flags.has('--utf8'),
     emit: mode,
+    cdn: cdn !== undefined,
   });
 
   const content = await emit(result, mode, {

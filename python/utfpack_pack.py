@@ -56,6 +56,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 
 try:
     import zlib
@@ -468,12 +469,17 @@ def _string_cost(s, served):
     return _gzip_size(raw)
 
 
-def _estimate(s, entry, served, table=None):
+def _estimate(s, entry, served, table=None, decoder_on_page=True):
+    cost = _string_cost(s, served)
+    if not decoder_on_page:
+        return cost
     decoder = (DECODER_BYTES if table is None else table)[entry]
-    return _string_cost(s, served) + decoder['min' if served == 'none' else served]
+    return cost + decoder['min' if served == 'none' else served]
 
 
-def _decoder_bytes_of(entry, served):
+def _decoder_bytes_of(entry, served, on_page=True):
+    if not on_page:
+        return 0
     decoder = GLOBAL_DECODER_BYTES.get(entry)
     if decoder is None:
         raise _error('no decoder size for %s' % entry)
@@ -502,12 +508,14 @@ def _candidates(codec, fmt, utf8):
 
 
 def pack(files, codec='auto', format='auto', served='none', utf8=False,
-         emit='module'):
+         emit='module', cdn=False):
     """Pack `files` (name -> str or bytes) into one string.
 
     `emit` says how the result will be rendered: 'script' and 'html' choose
     among the candidates with GLOBAL_DECODER_BYTES (the decoder that goes into
-    the page), 'module' and 'string' with DECODER_BYTES.
+    the page), 'module' and 'string' with DECODER_BYTES.  cdn=True says the
+    decoder is loaded from a CDN, so the page does not carry it: the decoder
+    counts as 0 bytes and only the data string sizes are compared.
 
     Returns {'string', 'codec', 'format', 'entry', 'module'}.
     """
@@ -524,7 +532,7 @@ def pack(files, codec='auto', format='auto', served='none', utf8=False,
                 continue
             entry = _entry_of(c, f)
             string = _encode_format(data, f)
-            size = _estimate(string, entry, served, table)
+            size = _estimate(string, entry, served, table, not cdn)
             if best is None or size < best['size']:
                 best = {'codec': c, 'format': f, 'entry': entry,
                         'string': string, 'size': size}
@@ -543,13 +551,14 @@ def pack(files, codec='auto', format='auto', served='none', utf8=False,
 
 
 def pack_scenes(scenes, codec='auto', format='auto', served='none',
-                utf8=False, emit='script'):
+                utf8=False, emit='script', cdn=False):
     """Pack several scenes (name -> files) with one shared codec and format.
 
     Returns {'codec', 'format', 'entry', 'strings'} where strings maps each
     scene name to its string.  Scenes are always rendered as script or html, so
     the candidates are chosen with GLOBAL_DECODER_BYTES (`emit` is accepted for
-    symmetry with pack()).
+    symmetry with pack()).  cdn=True counts the decoder as 0 bytes (it is
+    loaded from a CDN).
     """
     _validate_options(codec, format, served, emit)
     names = list(scenes)
@@ -570,7 +579,7 @@ def pack_scenes(scenes, codec='auto', format='auto', served='none',
                 continue
             entry = _entry_of(c, f)
             strings = [_encode_format(d, f) for d in data]
-            size = _decoder_bytes_of(entry, served)
+            size = _decoder_bytes_of(entry, served, not cdn)
             for s in strings:
                 size += _string_cost(s, served)
             if best is None or size < best['size']:
@@ -626,10 +635,28 @@ def cdn_base(base, version=None):
         return 'https://cdn.jsdelivr.net/npm/utfpack@%s' % version
     if base == 'unpkg':
         return 'https://unpkg.com/utfpack@%s' % version
+    message = ('cdn base must be jsdelivr, unpkg or an http(s) URL '
+               'without a trailing slash: %s' % (base,))
     if not isinstance(base, str) or not _CDN_URL.match(base) \
             or base.endswith('/'):
-        raise _error('cdn base must be jsdelivr, unpkg or an http(s) URL '
-                     'without a trailing slash: %s' % (base,))
+        raise _error(message)
+    # Rebuild the value as a URL: a host, no credentials, no query or fragment
+    # (rejects https://user:pass@host, https://: and https://@host).
+    try:
+        parts = urllib.parse.urlsplit(base)
+        parts.port  # raises ValueError for a bad port
+    except ValueError:
+        raise _error(message) from None
+    authority = base.split('/')[2]
+    if parts.scheme not in ('http', 'https') or not parts.hostname \
+            or '@' in authority or parts.query or parts.fragment \
+            or '?' in base or '#' in base:
+        raise _error(message)
+    # The integrity values belong to this version: a version in the URL must be it.
+    pinned = re.search(r'(?:^|/)utfpack@([^/]*)', parts.path)
+    if pinned and pinned.group(1) != version:
+        raise _error('pin the exact version %s in the CDN URL (the integrity '
+                     'values belong to utfpack@%s): %s' % (version, version, base))
     return base
 
 
@@ -929,7 +956,8 @@ def _command_pack_scenes(args, output):
         record[name] = dict(files)
 
     result = pack_scenes(record, codec=codec, format=args.format,
-                         served=args.served, utf8=args.utf8, emit=emit_mode)
+                         served=args.served, utf8=args.utf8, emit=emit_mode,
+                         cdn=args.cdn is not None)
     with_decoder = not args.no_decoder
     content = emit_scenes(result, emit_mode, global_name=args.global_name,
                           sync=args.sync, decoder=with_decoder, cdn=args.cdn)
@@ -972,7 +1000,8 @@ def _command_pack(args):
     files = _collect(args.paths, args.base,
                      None if output is None else os.path.abspath(output))
     result = pack(dict(files), codec=codec, format=args.format,
-                  served=args.served, utf8=args.utf8, emit=mode)
+                  served=args.served, utf8=args.utf8, emit=mode,
+                  cdn=args.cdn is not None)
     content = emit(result, mode, name=name, global_name=global_name,
                    sync=args.sync, decoder=not args.no_decoder, cdn=args.cdn)
     _write_output(output, content)

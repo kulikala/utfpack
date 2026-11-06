@@ -518,6 +518,35 @@ describe('CDN delivery in Chrome', () => {
       }
     });
 
+    await record('e3. control: the same tampered module imported without integrity runs', async () => {
+      // e2 と同じ改ざんした lzma.mjs を、integrity なし（c1 の直接 import）で読む。
+      // 改ざんは構文を壊さないので動く。e2 が止まった原因は integrity だと確定する。
+      const cdn = await startCdn({ tamper: ['lzma.mjs'] });
+      const pages = await startPages();
+      try {
+        const mod = cli(['pack', join(work, 'all'), '--base', join(work, 'all'), '--emit', 'module',
+          '--codec', lzma.codec, '--format', lzma.format, '--cdn', cdn.base]).stdout;
+        expect(mod.startsWith(`import{unpack}from"${cdn.base}/dist/cdn/lzma.mjs"`)).toBe(true);
+        pages.routes.set('/e3.mjs', { body: mod, type: 'text/javascript; charset=utf-8' });
+        pages.routes.set('/e3.html', {
+          body: page0(`<script type="module">import files from './e3.mjs';window.result=files;</script>\n`, CAPTURE),
+        });
+        const { page, seen, close } = await open(`${pages.origin}/e3.html`);
+        try {
+          expect(await decodeGlobals(page, ['result'])).toEqual({ result: expectedAll });
+          expect(cdn.log.some((e) => e.path.endsWith('/lzma.mjs') && e.status === 200), 'the tampered file was served').toBe(true);
+          expect(seen.console.filter((m) => /integrity|digest/i.test(m))).toEqual([]);
+          expect(seen.pageErrors).toEqual([]);
+          return 'tampered lzma.mjs served (200) and runs without integrity: e2 was stopped by integrity';
+        } finally {
+          await close();
+        }
+      } finally {
+        await cdn.close();
+        await pages.close();
+      }
+    });
+
     await record('e2. tampered module (import map integrity)', async () => {
       const cdn = await startCdn({ tamper: ['lzma.mjs'] });
       const pages = await startPages();

@@ -2,9 +2,9 @@
 // dist/cdn/sri.json（各ファイルの sha384）を書く。ビルドは決定的（同じ入力から同じバイト列）。
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -86,7 +86,19 @@ export async function buildCdn({ outDir = join(root, 'dist/cdn'), base = root } 
   return sri;
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// 直接実行か。シンボリックリンク越しの呼び出しでも同じ実体を指すよう、両側を realpath にする
+function runsDirectly() {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return (
+      realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (runsDirectly()) {
   try {
     await buildCdn();
   } catch (error) {
