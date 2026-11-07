@@ -17,7 +17,7 @@ Terms used below: a **dataset** is the set of files packed together (the six mea
 npm install utfpack
 ```
 
-The package includes the CLI (`npx utfpack`, Node 22 or later), the browser decoders, the prebuilt CDN files and a Python packer that needs only the standard library.
+The package includes the CLI (`npx utfpack`, Node 22 or later), the browser decoders, the prebuilt CDN files and a Python packer that needs only the Python 3.8+ standard library.
 
 ## Quick start
 
@@ -680,9 +680,16 @@ utfpack skill [--dir <skills dir>]
 
 `unpack` reads a module written by `pack` and writes the files into `-d <dir>`. For a plain string (from `--string`), `--entry <name>` names the entry (one of the six entries above). It rejects names that are absolute or contain `..`.
 
-`skill` prints the agent skill (see Agent skill); `--dir <dir>` writes it to `<dir>/utfpack/SKILL.md` instead.
+`skill` prints the agent skill, a Markdown instruction file for coding agents (see Agent skill), to stdout. `--dir <dir>` writes it to `<dir>/utfpack/SKILL.md` instead and prints that path.
 
-`stats` prints one table with a row for every codec and encoding combination and a row for as-is. A combination row gives the string bytes, the decoder bytes (module entry, minified) and their total, uncompressed, after gzip -9 and after brotli 11 (string and decoder compressed separately), and the total when the bundler escapes non-ASCII characters (`-` for dense, which grows under escaping). The as-is row gives the minified module that embeds the texts, with the same columns. Compare a combination's total with the as-is total in the column that matches how the file is served.
+`stats <paths…> [--base <dir>]` reads the same input as `pack` and prints one table: a row for each of the six codec and format pairs (`deflate/base91` … `lzma/dense`) and an `as-is` row for the minified module that embeds the texts directly. The columns:
+
+- `String bytes` and `Decoder`: the packed string and the decoder of that pair's module entry (minified).
+- `Total`: the two added, as the file is when served uncompressed.
+- `Total gzip -9` and `Total brotli 11`: the string and the decoder compressed separately, then added, as the file is when the server compresses it.
+- `Total, non-ASCII escaped`: the total when the bundler escapes non-ASCII characters (esbuild's default); `-` for dense, which grows under escaping.
+
+Pick the column that matches how the file is served and compare the smallest pair with `as-is`: packing pays only when the pair is smaller.
 
 ## Node API
 
@@ -787,12 +794,12 @@ The three LZMA entries (`utfpack/lzma`, `utfpack/lzma-base64`, `utfpack/lzma-den
 
 ## Agent skill
 
-The package ships an agent skill, `skills/utfpack/SKILL.md`, in the Agent Skills format (a Markdown file with `name` and `description` front matter) that Claude Code, Codex and other coding agents load from a skills directory. It tells an agent which `pack` command fits a page or app, how page code reads the data, and how to check the result. `utfpack skill` prints the file; `--dir` writes it as `<dir>/utfpack/SKILL.md` and prints that path:
+The package ships an agent skill, `skills/utfpack/SKILL.md`, in the Agent Skills format (a Markdown file with `name` and `description` front matter) that Claude Code, Codex and other coding agents load from a skills directory. It tells an agent whether packing pays for the way a page is served (from `stats`), which `pack` command fits a page or app, how to insert the output and read the data in page code, and how to check the result in a headless browser. `utfpack skill` prints the file; `--dir` writes it as `<dir>/utfpack/SKILL.md` and prints that path:
 
 ```sh
 npx utfpack skill --dir .claude/skills   # Claude Code, this project
 npx utfpack skill --dir ~/.claude/skills # Claude Code, all projects
-npx utfpack skill --dir .agents/skills   # agents that read .agents/skills
+npx utfpack skill --dir .agents/skills   # Codex and other agents that read .agents/skills
 ```
 
 ## License
