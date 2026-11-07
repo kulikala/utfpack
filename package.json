@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Pack several files into one compressed, JavaScript-safe string and unpack them in the browser.",
   "license": "MIT",
+  "author": "kulikala",
+  "homepage": "https://github.com/kulikala/utfpack#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kulikala/utfpack.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kulikala/utfpack/issues"
+  },
   "type": "module",
   "sideEffects": false,
   "unpkg": "dist/cdn/utfpack.js",
@@ -45,6 +54,7 @@
     "dist",
     "bin",
     "python/utfpack_pack.py",
+    "skills",
     "README.md",
     "LICENSE"
   ],
@@ -60,12 +70,21 @@
     "compare": "npm run build && node scripts/archive-compare.mjs && node scripts/archive-browser-check.mjs"
   },
   "keywords": [
-    "binary",
-    "encoding",
-    "unicode",
+    "pack",
+    "unpack",
+    "archive",
+    "bundle",
+    "embed",
+    "inline",
+    "browser",
+    "cdn",
+    "sri",
+    "base91",
     "base64",
     "deflate",
-    "compression"
+    "lzma",
+    "compression",
+    "utf-8"
   ],
   "dependencies": {
     "@gfx/zopfli": "^1.0.15",

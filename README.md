@@ -17,9 +17,7 @@ Terms used below: a **dataset** is the set of files packed together (the six mea
 npm install utfpack
 ```
 
-utfpack is not yet published to npm. `npm install utfpack`, `npx utfpack` and the `jsdelivr` and `unpkg` shorthands of `--cdn` work once version 0.1.0 is published. Until then, build a checkout with `npm run build` and run `node bin/utfpack.js` where this README writes `npx utfpack`, and serve the decoder from your own host (see Your own CDN under Serving the decoder from a CDN).
-
-Install it as a regular dependency: the generated module imports its decoder from this package at build or run time. Node 22 or later builds the module. The generated module needs ES modules, and a bundler or an import map to resolve `utfpack` (see Quick start). The deflate entry points also need `DecompressionStream` with `deflate-raw` (Chrome 103, Firefox 113, Safari 16.4 or later).
+The package includes the CLI (`npx utfpack`, Node 22 or later), the browser decoders, the prebuilt CDN files and a Python packer that needs only the standard library.
 
 ## Quick start
 
@@ -226,7 +224,7 @@ All scenes of a page use the same codec and format, because there is one decoder
 
 ## Serving the decoder from a CDN
 
-**Publication status.** utfpack is not yet published to npm. The `jsdelivr` and `unpkg` shorthands of `--cdn` name files of the published package, so they work once version 0.1.0 is published (a version that is not published answers 404 on the CDN). Until then, serve the files from your own host (see Your own CDN). The CDN response headers were measured on 2026-11-07 on an already published package (fflate 0.8.3) at jsDelivr and unpkg; the verification below ran against a local origin that sends those headers.
+The CDN response headers were measured on 2026-11-07 on an already published package (fflate 0.8.3) at jsDelivr and unpkg; the verification below ran against a local origin that sends those headers.
 
 The decoder can come from a CDN instead of the page. The package ships prebuilt files under `dist/cdn/`: `<name>.js` (the global decoder, classic script) and `<name>.mjs` (a single-file ES module with no relative imports, minified) for the six names `utfpack`, `base64`, `dense`, `lzma`, `lzma-base64` and `lzma-dense`, and `sri.json` with the Subresource Integrity (SRI) value of every file: its SHA-384 hash as `sha384-<base64>`, which a browser compares with the bytes it downloads. `package.json` points the `unpkg` and `jsdelivr` fields at `dist/cdn/utfpack.js`.
 
@@ -442,7 +440,7 @@ With the data inline (form 3 without `data.js`), `'self'` is not needed for `dat
 
 ### Verification
 
-`test/cdn-browser.test.ts` runs the 13 cases in Chrome 156.0.8078.80. A second local origin plays the CDN and sends the headers measured on jsDelivr (CORS, CORP, nosniff, immutable cache, brotli). The real CDN URLs are not tested because the package is not published. Every case below passes.
+`test/cdn-browser.test.ts` runs the 13 cases in Chrome 156.0.8078.80. A second local origin plays the CDN and sends the headers measured on jsDelivr (CORS, CORP, nosniff, immutable cache, brotli). The cases run against that local origin, not against the jsDelivr and unpkg URLs. Every case below passes.
 
 | Case | Result |
 | --- | --- |
@@ -654,6 +652,7 @@ utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out
 utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs] [--csp]
 utfpack unpack <file> -d <dir> [--entry <name>]
 utfpack stats <paths…> [--base <dir>]
+utfpack skill [--dir <skills dir>]
 ```
 
 `pack` reads files and directories (directories recursively, sorted by name) and writes the result to `-o`, or to stdout without `-o`.
@@ -680,6 +679,8 @@ utfpack stats <paths…> [--base <dir>]
 `decoder` writes the global-version decoder for one entry (one of the six entries above): `script` (default) is the decoder followed by a newline, `html` wraps it in `<script>` tags. `--global` renames the decoder's global.
 
 `unpack` reads a module written by `pack` and writes the files into `-d <dir>`. For a plain string (from `--string`), `--entry <name>` names the entry (one of the six entries above). It rejects names that are absolute or contain `..`.
+
+`skill` prints the agent skill (see Agent skill); `--dir <dir>` writes it to `<dir>/utfpack/SKILL.md` instead.
 
 `stats` prints one table with every codec and encoding combination: string bytes, decoder bytes, total, gzip -9 and brotli 11 sizes, and the as-is sizes with the utf8 and default charsets.
 
@@ -783,6 +784,16 @@ The three LZMA entries (`utfpack/lzma`, `utfpack/lzma-base64`, `utfpack/lzma-den
 - In a script or HTML page, the data script runs while the page loads and needs the decoder defined before it. `--emit script|html` writes the decoder first; with `--no-decoder` or `decoder`, the decoder and the data script have to agree on the entry and on the global name.
 - All scenes of one page use one codec and one format. Two decoders loaded under the same global replace each other.
 - `python/utfpack_pack.py` produces the same text as the Node tool except for the compressed bytes (zlib instead of zopfli).
+
+## Agent skill
+
+The package ships an agent skill, `skills/utfpack/SKILL.md`, in the Agent Skills format (a Markdown file with `name` and `description` front matter) that Claude Code, Codex and other coding agents load from a skills directory. It tells an agent which `pack` command fits a page or app, how page code reads the data, and how to check the result. `utfpack skill` prints the file; `--dir` writes it as `<dir>/utfpack/SKILL.md` and prints that path:
+
+```sh
+npx utfpack skill --dir .claude/skills   # Claude Code, this project
+npx utfpack skill --dir ~/.claude/skills # Claude Code, all projects
+npx utfpack skill --dir .agents/skills   # agents that read .agents/skills
+```
 
 ## License
 

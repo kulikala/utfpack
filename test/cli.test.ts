@@ -337,6 +337,23 @@ const allEntries = [
   'utfpack/lzma-dense',
 ];
 
+describe('CLI skill', () => {
+  test('prints the skill and writes it under --dir', () => {
+    const expected = readFileSync('skills/utfpack/SKILL.md', 'utf8');
+    expect(expected.startsWith('---\nname: utfpack\ndescription: Use when ')).toBe(true);
+    const printed = spawnSync(process.execPath, [bin, 'skill'], { encoding: 'utf8' });
+    expect(printed.status).toBe(0);
+    expect(printed.stdout).toBe(expected);
+    const dir = join(root, 'skills-out');
+    const written = spawnSync(process.execPath, [bin, 'skill', '--dir', dir], { encoding: 'utf8' });
+    expect(written.status).toBe(0);
+    expect(written.stdout.trim()).toBe(join(dir, 'utfpack', 'SKILL.md'));
+    expect(readFileSync(join(dir, 'utfpack', 'SKILL.md'), 'utf8')).toBe(expected);
+    const bad = spawnSync(process.execPath, [bin, 'skill', 'x'], { encoding: 'utf8' });
+    expect(bad.status).toBe(1);
+  });
+});
+
 describe('CLI decoder', () => {
   test('script (default) copies the bundled decoder', async () => {
     for (const entry of allEntries) {

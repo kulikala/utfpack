@@ -67,6 +67,7 @@ function usage(): string {
     '  utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs] [--csp]',
     '  utfpack unpack <file> -d <dir> [--entry <name>]',
     '  utfpack stats <paths…> [--base <dir>]',
+    '  utfpack skill [--dir <skills dir>]',
   ].join('\n');
 }
 
@@ -571,6 +572,25 @@ async function commandDecoder(args: string[]): Promise<void> {
   else writeFileSync(output, content);
 }
 
+async function commandSkill(args: string[]): Promise<void> {
+  const parsed = parseArgs(args, new Set(['--dir']), new Set());
+  if (parsed.positional.length > 0) fail('skill takes no input paths');
+  const text = readFileSync(
+    new URL('../skills/utfpack/SKILL.md', import.meta.url),
+    'utf8',
+  );
+  const dir = parsed.values.get('--dir');
+  if (dir === undefined) {
+    process.stdout.write(text);
+    return;
+  }
+  const target = join(dir, 'utfpack');
+  mkdirSync(target, { recursive: true });
+  const file = join(target, 'SKILL.md');
+  writeFileSync(file, text);
+  process.stdout.write(`${file}\n`);
+}
+
 function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
   const buffer = Buffer.from(value, 'base64');
   return new Uint8Array(buffer);
@@ -742,6 +762,7 @@ async function main(): Promise<void> {
   else if (command === 'stats') await commandStats(args);
   else if (command === 'decoder') await commandDecoder(args);
   else if (command === 'cdn') await commandCdn(args);
+  else if (command === 'skill') await commandSkill(args);
   else if (command === '--help' || command === '-h' || command === undefined) {
     process.stdout.write(usage() + '\n');
   } else fail(`unknown command: ${command}`);
