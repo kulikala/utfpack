@@ -238,7 +238,19 @@ function textRecord(files: Collected[]): Record<string, string> | undefined {
 interface AsisSizes {
   utf8: number;
   ascii: number;
+  gzip: number;
+  brotli: number;
   notMinified: boolean;
+}
+
+function gzipBytes(bytes: Uint8Array): number {
+  return gzipSync(bytes, { level: 9 }).length;
+}
+
+function brotliBytes(bytes: Uint8Array): number {
+  return brotliCompressSync(bytes, {
+    params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+  }).length;
 }
 
 async function asisSizes(source: string): Promise<AsisSizes> {
@@ -246,8 +258,14 @@ async function asisSizes(source: string): Promise<AsisSizes> {
   try {
     esbuild = await import('esbuild');
   } catch {
-    const bytes = Buffer.byteLength(source, 'utf8');
-    return { utf8: bytes, ascii: bytes, notMinified: true };
+    const bytes = Buffer.from(source, 'utf8');
+    return {
+      utf8: bytes.length,
+      ascii: bytes.length,
+      gzip: gzipBytes(bytes),
+      brotli: brotliBytes(bytes),
+      notMinified: true,
+    };
   }
   const utf8 = esbuild.transformSync(source, {
     minify: true,
@@ -260,9 +278,12 @@ async function asisSizes(source: string): Promise<AsisSizes> {
     loader: 'js',
     format: 'esm',
   }).code;
+  const bytes = Buffer.from(utf8, 'utf8');
   return {
-    utf8: Buffer.byteLength(utf8, 'utf8'),
+    utf8: bytes.length,
     ascii: Buffer.byteLength(ascii, 'utf8'),
+    gzip: gzipBytes(bytes),
+    brotli: brotliBytes(bytes),
     notMinified: false,
   };
 }
@@ -710,17 +731,15 @@ async function commandStats(args: string[]): Promise<void> {
     for (const format of formats) {
       const result = await pack(record, { codec, format, served: 'none' });
       const bytes = Buffer.from(result.string, 'utf8');
-      const decoder = DECODER_BYTES[result.entry]?.min;
+      const decoder = DECODER_BYTES[result.entry];
       if (decoder === undefined) fail(`no decoder size for ${result.entry}`);
       rows.push({
         label: `${codec}/${format}`,
         stringBytes: bytes.length,
-        decoder,
-        total: bytes.length + decoder,
-        gzip: gzipSync(bytes, { level: 9 }).length,
-        brotli: brotliCompressSync(bytes, {
-          params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-        }).length,
+        decoder: decoder.min,
+        total: bytes.length + decoder.min,
+        gzip: gzipBytes(bytes) + decoder.gzip,
+        brotli: brotliBytes(bytes) + decoder.brotli,
       });
     }
   }
@@ -733,30 +752,33 @@ async function commandStats(args: string[]): Promise<void> {
     'String bytes',
     'Decoder',
     'Total',
-    'gzip -9',
-    'brotli 11',
-    'as-is utf8',
-    'as-is default',
+    'Total gzip -9',
+    'Total brotli 11',
+    'Total, non-ASCII escaped',
   ];
   console.log(`| ${header.join(' | ')} |`);
   console.log(`|${header.map(() => '---').join('|')}|`);
   for (const row of rows) {
     console.log(
-      `| ${row.label} | ${row.stringBytes} | ${row.decoder} | ${row.total} | ${row.gzip} | ${row.brotli} | - | - |`,
+      `| ${row.label} | ${row.stringBytes} | ${row.decoder} | ${row.total} | ${row.gzip} | ${row.brotli} | ${row.label.endsWith('/dense') ? '-' : row.total} |`,
     );
   }
   if (asis === undefined) {
-    console.log(`| as-is | - | - | - | - | - | n/a | n/a |`);
+    console.log(`| as-is | - | - | n/a | n/a | n/a | n/a |`);
   } else {
     const note = asis.notMinified ? ' (not minified)' : '';
     console.log(
-      `| as-is | - | - | - | - | - | ${asis.utf8}${note} | ${asis.ascii}${note} |`,
+      `| as-is${note} | - | - | ${asis.utf8} | ${asis.gzip} | ${asis.brotli} | ${asis.ascii} |`,
     );
   }
 }
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    process.stdout.write(usage() + '\n');
+    return;
+  }
   if (command === 'pack') await commandPack(args);
   else if (command === 'unpack') await commandUnpack(args);
   else if (command === 'stats') await commandStats(args);

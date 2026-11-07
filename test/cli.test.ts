@@ -233,7 +233,13 @@ describe('CLI pack and unpack', () => {
         .split('\n')
         .filter((line) => /^\| (deflate|lzma)\//.test(line));
       expect(candidateLines).toHaveLength(6);
-      expect(result.stdout).toMatch(/^\| as-is \|/m);
+      expect(result.stdout).toMatch(/^\| as-is \| - \| - \| n\/a \| n\/a \| n\/a \| n\/a \|$/m);
+      const text = join(root, 'stats-text');
+      mkdirSync(text, { recursive: true });
+      writeFileSync(join(text, 'a.txt'), 'hello '.repeat(200));
+      const textResult = run(['stats', text, '--base', text]);
+      expect(textResult.status, textResult.stderr).toBe(0);
+      expect(textResult.stdout).toMatch(/^\| as-is \| - \| - \| \d+ \| \d+ \| \d+ \| \d+ \|$/m);
     },
   );
 
@@ -351,6 +357,14 @@ describe('CLI skill', () => {
     expect(readFileSync(join(dir, 'utfpack', 'SKILL.md'), 'utf8')).toBe(expected);
     const bad = spawnSync(process.execPath, [bin, 'skill', 'x'], { encoding: 'utf8' });
     expect(bad.status).toBe(1);
+  });
+
+  test('--help after a command prints the usage', () => {
+    for (const command of ['pack', 'unpack', 'skill']) {
+      const result = spawnSync(process.execPath, [bin, command, '--help'], { encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(result.stdout.startsWith('usage:')).toBe(true);
+    }
   });
 });
 

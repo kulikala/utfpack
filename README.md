@@ -682,7 +682,7 @@ utfpack skill [--dir <skills dir>]
 
 `skill` prints the agent skill (see Agent skill); `--dir <dir>` writes it to `<dir>/utfpack/SKILL.md` instead.
 
-`stats` prints one table with every codec and encoding combination: string bytes, decoder bytes, total, gzip -9 and brotli 11 sizes, and the as-is sizes with the utf8 and default charsets.
+`stats` prints one table with a row for every codec and encoding combination and a row for as-is. A combination row gives the string bytes, the decoder bytes (module entry, minified) and their total, uncompressed, after gzip -9 and after brotli 11 (string and decoder compressed separately), and the total when the bundler escapes non-ASCII characters (`-` for dense, which grows under escaping). The as-is row gives the minified module that embeds the texts, with the same columns. Compare a combination's total with the as-is total in the column that matches how the file is served.
 
 ## Node API
 
