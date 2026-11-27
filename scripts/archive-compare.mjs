@@ -6,7 +6,6 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { gzipSync, brotliCompressSync, constants } from 'node:zlib';
 import { encode91 } from '../src/base91.ts';
 import { pack } from '../src/pack.ts';
 
@@ -20,6 +19,7 @@ mkdirSync(work, { recursive: true });
 
 const sources = new Map([
   ['utfpack', join(root, 'src/index.ts')],
+  ['utfpack/base91', join(root, 'src/base91-entry.ts')],
   ['utfpack/base64', join(root, 'src/base64.ts')],
   ['utfpack/dense', join(root, 'src/dense.ts')],
   ['utfpack/lzma', join(root, 'src/lzma-entry.ts')],
@@ -104,12 +104,6 @@ async function bundleJs(contents, charset, plugins = []) {
   return Buffer.from(result.outputFiles[0].contents);
 }
 
-const gzip = (bytes) => gzipSync(bytes, { level: 9 }).length;
-const brotli = (bytes) =>
-  brotliCompressSync(bytes, {
-    params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length;
-
 const fixed = [
   { name: 'pack deflate + base91', codec: 'deflate', format: 'base91' },
   { name: 'pack deflate + base64', codec: 'deflate', format: 'base64' },
@@ -158,7 +152,7 @@ for (const [bname, files] of Object.entries(bundles)) {
     const result = await pack(record, {
       codec: item.codec,
       format: item.format,
-      served: 'none',
+      embedDecoder: true,
     });
     variants.set(item.name, {
       source: result.module,
@@ -166,11 +160,11 @@ for (const [bname, files] of Object.entries(bundles)) {
     });
   }
 
-  const automatic = await pack(record, { served: 'none' });
+  const automatic = await pack(record, { ascii: true, embedDecoder: true });
   if (automatic.format === 'dense') {
-    throw new Error(`${bname}: auto chose dense with utf8: false`);
+    throw new Error(`${bname}: auto chose dense with ascii: true`);
   }
-  variants.set('pack auto (served none)', {
+  variants.set('pack auto', {
     source: automatic.module,
     decoderSource: automatic.module.replace(JSON.stringify(automatic.string), '""'),
   });
@@ -213,8 +207,6 @@ for (const [bname, files] of Object.entries(bundles)) {
     row.v[vname] = {
       utf8: js.length,
       ascii: ascii.length,
-      gzip: gzip(js),
-      brotli: brotli(js),
       decoder,
       file,
     };
@@ -230,8 +222,8 @@ const fmt = (n) => n.toLocaleString('en-US');
 for (const row of results) {
   const base = row.v['as-is'];
   log(`\n### ${row.bname} — ${row.files} files, ${fmt(row.text)} bytes of text\n`);
-  log('| JS module | decoder | utf8 charset | vs as-is | default charset | vs as-is | gzip -9 | brotli 11 |');
-  log('|---|---:|---:|---:|---:|---:|---:|---:|');
+  log('| JS module | decoder | utf8 charset | vs as-is | default charset | vs as-is |');
+  log('|---|---:|---:|---:|---:|---:|');
   const best = Math.min(...Object.values(row.v).map((value) => value.utf8));
   for (const [name, value] of Object.entries(row.v)) {
     const pct = (a, b) =>
@@ -239,14 +231,14 @@ for (const row of results) {
     const utf8 =
       value.utf8 === best ? `**${fmt(value.utf8)}**` : fmt(value.utf8);
     log(
-      `| ${name} | ${fmt(value.decoder)} | ${utf8} | ${pct(value.utf8, base.utf8)} | ${fmt(value.ascii)} | ${pct(value.ascii, base.ascii)} | ${fmt(value.gzip)} | ${fmt(value.brotli)} |`,
+      `| ${name} | ${fmt(value.decoder)} | ${utf8} | ${pct(value.utf8, base.utf8)} | ${fmt(value.ascii)} | ${pct(value.ascii, base.ascii)} |`,
     );
   }
 }
 
 log('\n### Summary: as-is vs smallest packed module\n');
-log('| Bundle | Text | as-is (utf8) | best packed (utf8) | as-is (default) | best packed (default) | as-is gzip | best packed gzip | as-is brotli | best packed brotli |');
-log('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+log('| Bundle | Text | as-is (utf8) | best packed (utf8) | as-is (default) | best packed (default) |');
+log('|---|---:|---:|---:|---:|---:|');
 for (const row of results) {
   const best = (key) => {
     let chosen;
@@ -260,12 +252,12 @@ for (const row of results) {
   };
   const asis = row.v['as-is'];
   log(
-    `| ${row.bname.split(':')[0]} | ${fmt(row.text)} | ${fmt(asis.utf8)} | ${best('utf8')} | ${fmt(asis.ascii)} | ${best('ascii')} | ${fmt(asis.gzip)} | ${best('gzip')} | ${fmt(asis.brotli)} | ${best('brotli')} |`,
+    `| ${row.bname.split(':')[0]} | ${fmt(row.text)} | ${fmt(asis.utf8)} | ${best('utf8')} | ${fmt(asis.ascii)} | ${best('ascii')} |`,
   );
 }
 
 log(
-  '\nNote: dense is not an auto candidate when utf8 is false, so `pack auto (served none)` never chooses a dense row.',
+  '\nNote: every packed module imports its decoder from the package and is bundled with it (embedDecoder: true). `pack auto` uses ascii: true, so it never chooses a dense row.',
 );
 
 const text = output.join('\n') + '\n';
