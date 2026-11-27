@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Pack several files into one compressed, JavaScript-safe string and unpack them in the browser.",
   "license": "MIT",
-  "author": "kulikala",
+  "author": "Kaz Namba",
   "homepage": "https://github.com/kulikala/utfpack#readme",
   "repository": {
     "type": "git",
