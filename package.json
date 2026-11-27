@@ -57,6 +57,7 @@
     "bin",
     "python/utfpack_pack.py",
     "skills",
+    "docs",
     "README.md",
     "LICENSE"
   ],
