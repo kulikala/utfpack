@@ -56,6 +56,7 @@ def mixed_data(rng):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
+    # Multibyte sample: Japanese text (3-byte UTF-8)
     japanese = "吾輩は猫である。"
     rng = random.Random(1)
     random_data = bytes(rng.getrandbits(8) for _ in range(64 * 1024))

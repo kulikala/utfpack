@@ -29,6 +29,7 @@ function randomBytes(length: number, seed: number): Uint8Array {
 }
 
 const source = {
+  // Multibyte sample: Japanese text with an emoji exercises non-ASCII text handling
   'hello.txt': 'こんにちは世界 🙂\n',
   'nested/notes.md': '# Notes\n\nHello, 世界.\n',
   'image.bin': randomBytes(4096, 0x12345678),
@@ -41,7 +42,7 @@ const expected: Record<string, string | number[]> = {
 };
 
 const combos: { codec: RealCodec; format: RealFormat; entry: string }[] = [
-  { codec: 'deflate', format: 'base91', entry: 'utfpack' },
+  { codec: 'deflate', format: 'base91', entry: 'utfpack/base91' },
   { codec: 'deflate', format: 'base64', entry: 'utfpack/base64' },
   { codec: 'deflate', format: 'dense', entry: 'utfpack/dense' },
   { codec: 'lzma', format: 'base91', entry: 'utfpack/lzma' },
@@ -78,7 +79,7 @@ describe('browser entries', () => {
         const result = await pack(source, {
           codec: combo.codec,
           format: combo.format,
-          served: 'none',
+          embedDecoder: true,
         });
         const string = JSON.stringify(result.string);
         const contents =
@@ -139,6 +140,95 @@ describe('browser entries', () => {
           expectRecord(decoded.sync!, `${combo.codec}/${combo.format} sync`);
         } else {
           expect(decoded.sync).toBeUndefined();
+        }
+      },
+    );
+  }
+});
+
+describe('browser: the universal entry', () => {
+  for (const combo of combos) {
+    test(
+      `utfpack decodes ${combo.codec}/${combo.format}; lzma also without DecompressionStream`,
+      { timeout: 120_000 },
+      async () => {
+        const result = await pack(source, { codec: combo.codec, format: combo.format });
+        const bundled = await build({
+          stdin: {
+            contents: `export{unpack,unpackSync}from"utfpack";`,
+            resolveDir: process.cwd(),
+            loader: 'js',
+            sourcefile: 'entry.js',
+          },
+          bundle: true,
+          format: 'esm',
+          charset: 'utf8',
+          write: false,
+          logLevel: 'silent',
+        });
+        const tab = await browser.newPage();
+        try {
+          await tab.goto('data:text/html,<meta charset=utf-8>');
+          const decoded = await tab.evaluate(
+            async ({ js, string, lzma }) => {
+              const url = URL.createObjectURL(
+                new Blob([js], { type: 'text/javascript;charset=utf-8' }),
+              );
+              const dynamicImport = new Function('url', 'return import(url)') as (
+                url: string,
+              ) => Promise<any>;
+              const module = await dynamicImport(url);
+              const convert = (record: Record<string, unknown>) =>
+                Object.fromEntries(
+                  Object.entries(record).map(([name, value]) => [
+                    name,
+                    typeof value === 'string' ? value : Array.from(value as Uint8Array),
+                  ]),
+                );
+              const main = convert(await module.unpack(string));
+              let sync: Record<string, string | number[]> | undefined;
+              let syncError: { name: string; code: string; message: string } | undefined;
+              try {
+                sync = convert(module.unpackSync(string));
+              } catch (error) {
+                const e = error as { name: string; code: string; message: string };
+                syncError = { name: e.name, code: e.code, message: e.message };
+              }
+              // a browser without DecompressionStream
+              delete (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
+              let without: Record<string, string | number[]> | undefined;
+              let withoutError: string | undefined;
+              try {
+                without = convert(await module.unpack(string));
+              } catch (error) {
+                withoutError = (error as Error).name;
+              }
+              return {
+                main,
+                sync,
+                syncError,
+                without,
+                withoutError,
+                gone: typeof DecompressionStream,
+                lzma,
+              };
+            },
+            { js: bundled.outputFiles[0]!.text, string: result.string, lzma: combo.codec === 'lzma' },
+          );
+          const label = `${combo.codec}/${combo.format}`;
+          expectRecord(decoded.main, label);
+          expect(decoded.gone).toBe('undefined');
+          if (combo.codec === 'lzma') {
+            expectRecord(decoded.sync!, `${label} sync`);
+            expectRecord(decoded.without!, `${label} without DecompressionStream`);
+          } else {
+            expect(decoded.syncError).toMatchObject({ name: 'UtfpackError', code: 'bad-format' });
+            expect(decoded.syncError!.message).toMatch(/unpackSync needs an lzma string/);
+            expect(decoded.without).toBeUndefined();
+            expect(decoded.withoutError).toBe('ReferenceError');
+          }
+        } finally {
+          await tab.close();
         }
       },
     );
@@ -214,7 +304,7 @@ for (const runner of sceneRunners) describe(runner.title, () => {
         const out = join(dir, 'body.html');
         const result = spawnSync(
           runner.command,
-          [runner.script, 'pack', ...cliArgs, '-o', out, ...args],
+          [runner.script, 'pack', ...cliArgs, '-o', out, '--embed-decoder', ...args],
           { encoding: 'utf8' },
         );
         expect(result.status, result.stderr).toBe(0);
@@ -298,7 +388,7 @@ for (const runner of sceneRunners) describe(`browser: one data set made by ${run
         const out = join(dir, 'body.html');
         const result = spawnSync(
           runner.command,
-          [runner.script, 'pack', input, '--base', input, '-o', out, '--emit', 'html', '--codec', 'deflate', ...args],
+          [runner.script, 'pack', input, '--base', input, '-o', out, '--emit', 'html', '--codec', 'deflate', '--embed-decoder', ...args],
           { encoding: 'utf8' },
         );
         expect(result.status, result.stderr).toBe(0);

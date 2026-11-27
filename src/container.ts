@@ -23,23 +23,33 @@ export function unpackContainer(b: Uint8Array): Unpacked {
   const need = (n: number): void => {
     if (n > b.length - p) corrupt();
   };
-  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  // fatal: the packer marks an entry as text only when its bytes are valid UTF-8
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
+  const text = (d: Uint8Array): string => {
+    try {
+      return decoder.decode(d);
+    } catch {
+      return corrupt();
+    }
+  };
   const meta: [string, number][] = [];
   const count = size();
   need(count);
   for (let n = count; n > 0; n--) {
     const len = size();
     need(len);
-    const name = decoder.decode(b.subarray(p, (p += len)));
+    const name = text(b.subarray(p, (p += len)));
     meta.push([name, size()]);
   }
   const out: Unpacked = {};
   for (const [name, f] of meta) {
-    const len = f >> 1;
+    // f can exceed 2^31, so no bit operators
+    const len = Math.floor(f / 2);
     need(len);
+    if (Object.hasOwn(out, name)) corrupt();
     const data = b.subarray(p, (p += len));
     Object.defineProperty(out, name, {
-      value: f & 1 ? decoder.decode(data) : data.slice(),
+      value: f % 2 ? text(data) : data.slice(),
       enumerable: true,
       writable: true,
       configurable: true,

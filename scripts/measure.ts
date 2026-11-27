@@ -1,17 +1,11 @@
-// size.ts と test/size.test.ts が共有する計測（min・gzip -9・brotli 11）と、
-// 復号器に現れてはならない並びの表。
+// Measurements shared by size.ts and test/size.test.ts (byte size after minify), and
+// the table of sequences that must not appear in a decoder.
 import { build } from 'esbuild';
-import { constants, brotliCompressSync, gzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export interface Sizes {
+export interface Measured {
   min: number;
-  gzip: number;
-  brotli: number;
-}
-
-export interface Measured extends Sizes {
   inputs: Record<string, { bytesInOutput: number }>;
 }
 
@@ -20,16 +14,18 @@ export const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 export interface EsmEntry {
   entry: string;
   label: string;
+  /** Entry point for deflate only (must not include the LZMA decoder) */
   deflate: boolean;
   budget: number;
 }
 
 export const esmEntries: EsmEntry[] = [
-  { entry: 'utfpack', label: 'deflate + base91', deflate: true, budget: 1100 },
-  { entry: 'utfpack/base64', label: 'deflate + base64', deflate: true, budget: 800 },
+  { entry: 'utfpack', label: 'all six formats', deflate: false, budget: 6500 },
+  { entry: 'utfpack/base91', label: 'deflate + base91', deflate: true, budget: 1500 },
+  { entry: 'utfpack/base64', label: 'deflate + base64', deflate: true, budget: 1200 },
   { entry: 'utfpack/dense', label: 'deflate + dense', deflate: true, budget: 3300 },
-  { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3600 },
-  { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3300 },
+  { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3900 },
+  { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3600 },
   { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 5800 },
 ];
 
@@ -40,12 +36,13 @@ export interface GlobalEntry {
 }
 
 export const globalEntries: GlobalEntry[] = [
-  { entry: 'utfpack', file: 'utfpack.js', budget: 1300 },
-  { entry: 'utfpack/base64', file: 'base64.js', budget: 1000 },
-  { entry: 'utfpack/dense', file: 'dense.js', budget: 3600 },
-  { entry: 'utfpack/lzma', file: 'lzma.js', budget: 4300 },
-  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.js', budget: 4000 },
-  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 6300 },
+  { entry: 'utfpack', file: 'utfpack.js', budget: 6700 },
+  { entry: 'utfpack/base91', file: 'base91.js', budget: 1500 },
+  { entry: 'utfpack/base64', file: 'base64.js', budget: 1200 },
+  { entry: 'utfpack/dense', file: 'dense.js', budget: 3300 },
+  { entry: 'utfpack/lzma', file: 'lzma.js', budget: 4000 },
+  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.js', budget: 3700 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 5800 },
 ];
 
 export interface CdnEntry {
@@ -54,14 +51,15 @@ export interface CdnEntry {
   budget: number;
 }
 
-// dist/cdn の .mjs（単一ファイルの ESM）
+// .mjs files in dist/cdn (single-file ESM)
 export const cdnMjsEntries: CdnEntry[] = [
-  { entry: 'utfpack', file: 'utfpack.mjs', budget: 1200 },
-  { entry: 'utfpack/base64', file: 'base64.mjs', budget: 900 },
-  { entry: 'utfpack/dense', file: 'dense.mjs', budget: 3400 },
-  { entry: 'utfpack/lzma', file: 'lzma.mjs', budget: 3900 },
-  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.mjs', budget: 3600 },
-  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.mjs', budget: 5900 },
+  { entry: 'utfpack', file: 'utfpack.mjs', budget: 6700 },
+  { entry: 'utfpack/base91', file: 'base91.mjs', budget: 1500 },
+  { entry: 'utfpack/base64', file: 'base64.mjs', budget: 1200 },
+  { entry: 'utfpack/dense', file: 'dense.mjs', budget: 3300 },
+  { entry: 'utfpack/lzma', file: 'lzma.mjs', budget: 4000 },
+  { entry: 'utfpack/lzma-base64', file: 'lzma-base64.mjs', budget: 3700 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.mjs', budget: 5800 },
 ];
 
 export const dangerous: { label: string; test: (text: string) => boolean }[] = [
@@ -76,17 +74,7 @@ export const dangerous: { label: string; test: (text: string) => boolean }[] = [
   { label: 'new Function', test: (t) => /new\s+Function/.test(t) },
 ];
 
-export function sizesOf(bytes: Uint8Array): Sizes {
-  return {
-    min: bytes.length,
-    gzip: gzipSync(bytes, { level: 9 }).length,
-    brotli: brotliCompressSync(bytes, {
-      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-    }).length,
-  };
-}
-
-// ESM 版: `import{unpack}from"<entry>"` を esbuild で束ねて minify した大きさ
+// ESM size: `import{unpack}from"<entry>"` bundled and minified with esbuild
 export async function measureEsm(entry: string): Promise<Measured> {
   const result = await build({
     stdin: {
@@ -98,6 +86,7 @@ export async function measureEsm(entry: string): Promise<Measured> {
     bundle: true,
     minify: true,
     format: 'esm',
+    target: 'es2022',
     platform: 'browser',
     write: false,
     metafile: true,
@@ -111,19 +100,19 @@ export async function measureEsm(entry: string): Promise<Measured> {
   const outputMeta = Object.values(metafile.outputs)[0];
 
   return {
-    ...sizesOf(Buffer.from(output.contents)),
+    min: output.contents.length,
     inputs: outputMeta?.inputs ?? {},
   };
 }
 
-// グローバル版: dist/global のファイルの大きさ
-export function measureGlobalFile(file: string): Sizes & { text: string } {
+// Global build: size of the files in dist/global
+export function measureGlobalFile(file: string): { min: number; text: string } {
   const bytes = readFileSync(`${projectRoot}dist/global/${file}`);
-  return { ...sizesOf(bytes), text: bytes.toString('utf8') };
+  return { min: bytes.length, text: bytes.toString('utf8') };
 }
 
-// CDN 版: dist/cdn のファイルの大きさ
-export function measureCdnFile(file: string): Sizes & { text: string } {
+// Distribution: size of the files in dist/cdn
+export function measureCdnFile(file: string): { min: number; text: string } {
   const bytes = readFileSync(`${projectRoot}dist/cdn/${file}`);
-  return { ...sizesOf(bytes), text: bytes.toString('utf8') };
+  return { min: bytes.length, text: bytes.toString('utf8') };
 }

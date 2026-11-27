@@ -49,8 +49,8 @@ describe('dense profile (I-6)', () => {
     }
     expect(dense.classes.map((c) => [c.count, c.width])).toEqual([
       [91, 1],
-      [1888, 2],
-      [61403, 3],
+      [1878, 2],
+      [61371, 3],
     ]);
   });
 
@@ -79,6 +79,55 @@ describe('dense profile (I-6)', () => {
     }
   });
 
+  test('none of the 42 format characters (Cf) is in a class', () => {
+    const removed = [
+      0xad, 0x600, 0x601, 0x602, 0x603, 0x604, 0x605, 0x61c, 0x6dd, 0x70f,
+      0x890, 0x891, 0x8e2, 0x180e,
+      0x200b, 0x200c, 0x200d, 0x200e, 0x200f,
+      0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
+      0x2060, 0x2061, 0x2062, 0x2063, 0x2064,
+      0x2066, 0x2067, 0x2068, 0x2069, 0x206a, 0x206b, 0x206c, 0x206d, 0x206e, 0x206f,
+      0xfff9, 0xfffa, 0xfffb,
+    ];
+    expect(removed).toHaveLength(42);
+    for (const cp of removed) {
+      for (const cls of dense.classes) {
+        expect(inClass(cls, cp), `U+${cp.toString(16).padStart(4, '0')}`).toBe(false);
+      }
+      expectCode(() => decodeBytes(dense, String.fromCodePoint(cp)), 'invalid-char');
+    }
+  });
+
+  test('no character of the alphabet is Cf, Cc, Cs, Zl or Zp', () => {
+    // the JS engine's Unicode tables; the ranges in src/profiles.ts stay literal
+    const bad = /[\p{Cf}\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u;
+    const found: string[] = [];
+    let total = 0;
+    for (const cls of dense.classes) {
+      for (let i = 0; i < cls.ranges.length; i += 2) {
+        for (let k = 0; k < cls.ranges[i + 1]!; k++) {
+          const cp = cls.ranges[i]! + k;
+          total++;
+          if (bad.test(String.fromCharCode(cp))) found.push(`U+${cp.toString(16)}`);
+        }
+      }
+    }
+    expect(total).toBe(91 + 1878 + 61371);
+    expect(found).toEqual([]);
+  });
+
+  test('every character is as wide in UTF-8 as its class says', () => {
+    const encoder = new TextEncoder();
+    for (const cls of dense.classes) {
+      for (let i = 0; i < cls.ranges.length; i += 2) {
+        const first = cls.ranges[i]!;
+        const last = first + cls.ranges[i + 1]! - 1;
+        expect(encoder.encode(String.fromCharCode(first))).toHaveLength(cls.width);
+        expect(encoder.encode(String.fromCharCode(last))).toHaveLength(cls.width);
+      }
+    }
+  });
+
   test('pad is zero for every remainder', () => {
     const K = prepare(dense).K;
     for (let n = 1; n <= K; n++) expect(padFor(dense, n)).toBe(0);
@@ -90,7 +139,11 @@ describe('dense profile (I-6)', () => {
 });
 
 describe('dense entry validation', () => {
-  test('unpack rejects empty input', async () => {
-    await expect(unpack('')).rejects.toBeInstanceOf(Error);
+  test('unpack rejects empty input with bad-format', async () => {
+    await expect(unpack('')).rejects.toMatchObject({ name: 'UtfpackError', code: 'bad-format' });
+  });
+
+  test('unpack rejects a marker without data', async () => {
+    await expect(unpack('C')).rejects.toBeInstanceOf(UtfpackError);
   });
 });

@@ -1,7 +1,7 @@
 {
   "name": "utfpack",
   "version": "0.1.0",
-  "description": "Pack several files into one compressed, JavaScript-safe string and unpack them in the browser.",
+  "description": "Compress local data files into one compact, JavaScript-safe text string and decode them in the browser.",
   "license": "MIT",
   "author": "Kaz Namba",
   "homepage": "https://github.com/kulikala/utfpack#readme",
@@ -14,12 +14,14 @@
   },
   "type": "module",
   "sideEffects": false,
-  "unpkg": "dist/cdn/utfpack.js",
-  "jsdelivr": "dist/cdn/utfpack.js",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./base91": {
+      "types": "./dist/base91-entry.d.ts",
+      "default": "./dist/base91-entry.js"
     },
     "./base64": {
       "types": "./dist/base64.d.ts",
@@ -70,10 +72,10 @@
     "compare": "npm run build && node scripts/archive-compare.mjs && node scripts/archive-browser-check.mjs"
   },
   "keywords": [
+    "data",
+    "json",
     "pack",
     "unpack",
-    "archive",
-    "bundle",
     "embed",
     "inline",
     "browser",

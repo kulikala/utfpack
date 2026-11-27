@@ -1,9 +1,10 @@
-// python/utfpack_pack.template.py の __DECODERS__ に dist/global の 6 つの復号器を
-// 文字列の辞書として差し込み、python/utfpack_pack.py を書く。
+// Inserts the 7 decoders from dist/global into __DECODERS__ in python/utfpack_pack.template.py
+// as a dictionary of strings, and writes python/utfpack_pack.py.
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const entries = [
   ['utfpack', 'utfpack.js'],
+  ['utfpack/base91', 'base91.js'],
   ['utfpack/base64', 'base64.js'],
   ['utfpack/dense', 'dense.js'],
   ['utfpack/lzma', 'lzma.js'],
@@ -32,7 +33,7 @@ const lines = entries.map(([entry, file]) => {
     console.error(`build-python: ${file} does not start with "var utfpack="`);
     process.exit(1);
   }
-  // JSON の文字列は Python の文字列リテラルとしても同じ値になる（ASCII の外はそのまま置く）
+  // A JSON string has the same value as a Python string literal (non-ASCII characters are kept as they are)
   return `    ${JSON.stringify(entry)}: ${JSON.stringify(text)},`;
 });
 

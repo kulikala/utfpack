@@ -43,6 +43,7 @@ function randomBytes(length: number, seed: number): Uint8Array {
 const binary = randomBytes(4096, 0x51ed270b);
 
 mkdirSync(join(source, 'sub'), { recursive: true });
+// Multibyte sample: Japanese text with an emoji exercises non-ASCII text handling
 writeFileSync(join(source, 'a.txt'), 'こんにちは世界\n');
 writeFileSync(join(source, 'z.txt'), 'Hello, 世界 🙂\n');
 writeFileSync(join(source, 'sub', 'b.json'), '{"a":1,"b":[true,null]}\n');
@@ -132,7 +133,7 @@ describe('CLI pack and unpack', () => {
   }
 
   test(
-    '--string with unpack --entry',
+    '--string, then unpack reads the marker',
     { timeout: 120_000 },
     () => {
       const stringPath = join(root, 'payload.txt');
@@ -151,12 +152,11 @@ describe('CLI pack and unpack', () => {
         'base64',
       ]);
       expect(packed.status, packed.stderr).toBe(0);
+      expect(readFileSync(stringPath, 'utf8')[0]).toBe('B');
 
       const unpacked = run([
         'unpack',
         stringPath,
-        '--entry',
-        'utfpack/base64',
         '-d',
         outDir,
       ]);
@@ -166,7 +166,7 @@ describe('CLI pack and unpack', () => {
   );
 
   test(
-    'the generated module imports from the package entry',
+    'the --embed-decoder module imports from the package entry',
     { timeout: 120_000 },
     async () => {
       const modulePath = join(root, 'import-me.mjs');
@@ -181,8 +181,10 @@ describe('CLI pack and unpack', () => {
         'lzma',
         '--format',
         'base91',
+        '--embed-decoder',
       ]);
       expect(packed.status, packed.stderr).toBe(0);
+      expect(readFileSync(modulePath, 'utf8')).toContain('from"utfpack/lzma"');
 
       const module = await import(
         pathToFileURL(modulePath).href + '?t=' + Date.now()
@@ -224,22 +226,63 @@ describe('CLI pack and unpack', () => {
   );
 
   test(
+    'the default module exports the string; the universal decoder unpacks it',
+    { timeout: 120_000 },
+    async () => {
+      for (const codec of codecs) {
+        for (const format of formats) {
+          const dataPath = join(root, `data-${codec}-${format}.mjs`);
+          const packed = run([
+            'pack', source, '--base', source, '-o', dataPath, '--codec', codec, '--format', format,
+          ]);
+          expect(packed.status, packed.stderr).toBe(0);
+          const pagePath = join(root, `page-${codec}-${format}.mjs`);
+          writeFileSync(
+            pagePath,
+            `import { unpack } from 'utfpack';\nimport data from ${JSON.stringify(pathToFileURL(dataPath).href)};\nexport default await unpack(data);\n`,
+          );
+          const got = ((await import(pathToFileURL(pagePath).href)) as {
+            default: Record<string, string | Uint8Array>;
+          }).default;
+          const expected = expectedRecord();
+          expect(Object.keys(got).sort()).toEqual(Object.keys(expected).sort());
+          for (const [name, value] of Object.entries(expected)) {
+            if (typeof value === 'string') expect(got[name], name).toBe(value);
+            else expect(got[name], name).toEqual(value);
+          }
+        }
+      }
+    },
+  );
+
+  test(
     'stats lists six candidates and an as-is row',
     { timeout: 120_000 },
     () => {
       const result = run(['stats', source, '--base', source]);
       expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.split('\n')[0]).toBe(
+        '| Candidate | String bytes | Decoder | Total | Total, non-ASCII escaped |',
+      );
+      expect(result.stdout).not.toMatch(/gzip|brotli/i);
       const candidateLines = result.stdout
         .split('\n')
         .filter((line) => /^\| (deflate|lzma)\//.test(line));
       expect(candidateLines).toHaveLength(6);
-      expect(result.stdout).toMatch(/^\| as-is \| - \| - \| n\/a \| n\/a \| n\/a \| n\/a \|$/m);
+      expect(result.stdout).toMatch(/^\| as-is \| n\/a \| - \| n\/a \| n\/a \|$/m);
+      for (const line of candidateLines) {
+        const cells = line.split('|').map((cell) => cell.trim());
+        const [, label, string, decoder, total, escaped] = cells;
+        expect(Number(string) + Number(decoder), label).toBe(Number(total));
+        expect(escaped, label).toBe(label!.endsWith('/dense') ? '-' : total);
+      }
+      expect(candidateLines[0]).toMatch(/^\| deflate\/base91 \| \d+ \| \d+ \| \d+ \| \d+ \|$/);
       const text = join(root, 'stats-text');
       mkdirSync(text, { recursive: true });
       writeFileSync(join(text, 'a.txt'), 'hello '.repeat(200));
       const textResult = run(['stats', text, '--base', text]);
       expect(textResult.status, textResult.stderr).toBe(0);
-      expect(textResult.stdout).toMatch(/^\| as-is \| - \| - \| \d+ \| \d+ \| \d+ \| \d+ \|$/m);
+      expect(textResult.stdout).toMatch(/^\| as-is \| (\d+) \| - \| \1 \| \d+ \|$/m);
     },
   );
 
@@ -336,6 +379,7 @@ describe('CLI pack and unpack', () => {
 
 const allEntries = [
   'utfpack',
+  'utfpack/base91',
   'utfpack/base64',
   'utfpack/dense',
   'utfpack/lzma',
@@ -359,11 +403,46 @@ describe('CLI skill', () => {
     expect(bad.status).toBe(1);
   });
 
-  test('--help after a command prints the usage', () => {
-    for (const command of ['pack', 'unpack', 'skill']) {
-      const result = spawnSync(process.execPath, [bin, command, '--help'], { encoding: 'utf8' });
+  test('--help prints the usage of all commands', () => {
+    for (const args of [['--help'], ['-h'], []]) {
+      const result = spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8' });
       expect(result.status).toBe(0);
       expect(result.stdout.startsWith('usage:')).toBe(true);
+      for (const command of ['pack', 'decoder', 'sri', 'unpack', 'stats', 'skill']) {
+        expect(result.stdout).toContain(`utfpack ${command} `);
+      }
+      expect(result.stdout).toContain('utfpack <command> --help');
+    }
+  });
+
+  test('--help after a command lists each of its options', () => {
+    const options: Record<string, string[]> = {
+      pack: [
+        '<paths…>', '-o <file>', '--base <dir>', '--codec <name>', '--format <name>', '--ascii',
+        '--emit <mode>', '--string', '--name <ident>', '--global <ident>', '--sync',
+        '--embed-decoder', '--csp', '--scene <name>=<path>',
+      ],
+      decoder: ['--entry <entry>', '--emit <mode>', '--global <ident>', '-o <file>'],
+      sri: ['--entry <entry>', '--kind <kind>'],
+      unpack: ['<file>', '-d <dir>'],
+      stats: ['<paths…>', '--base <dir>'],
+      skill: ['--dir <skills dir>'],
+    };
+    for (const [command, names] of Object.entries(options)) {
+      for (const flag of ['--help', '-h']) {
+        for (const args of [[command, flag], [command, 'x', flag]]) {
+          const result = spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8' });
+          expect(result.status).toBe(0);
+          expect(result.stdout.startsWith('usage:\n  utfpack ' + command + ' ')).toBe(true);
+          for (const name of names) {
+            const line = result.stdout.split('\n').find((l) => l.startsWith('  ' + name + ' '));
+            expect(line, `${command}: ${name}`).toBeDefined();
+            expect(line!.slice(2 + name.length).trim().length).toBeGreaterThan(10);
+          }
+          for (const line of result.stdout.split('\n')) expect(line.length).toBeLessThanOrEqual(100);
+          expect(result.stdout).not.toMatch(/gzip|brotli|CDN|https?:/i);
+        }
+      }
     }
   });
 });
@@ -422,8 +501,8 @@ describe('CLI decoder', () => {
 describe('CLI pack output shapes', () => {
   const file = join(source, 'a.txt');
 
-  test('--emit script and html: the decoder comes first, then the data', async () => {
-    const script = run(['pack', file, '--emit', 'script', '--codec', 'deflate']);
+  test('--emit script and html with --embed-decoder: the decoder comes first, then the data', async () => {
+    const script = run(['pack', file, '--emit', 'script', '--codec', 'deflate', '--embed-decoder']);
     expect(script.status, script.stderr).toBe(0);
     const entry = /entry=(\S+)/.exec(script.stderr)![1]!;
     const decoder = await decoderScript(entry);
@@ -434,7 +513,7 @@ describe('CLI pack output shapes', () => {
       ),
     );
 
-    const html = run(['pack', file, '--emit', 'html', '--codec', 'deflate']);
+    const html = run(['pack', file, '--emit', 'html', '--codec', 'deflate', '--embed-decoder']);
     expect(html.status, html.stderr).toBe(0);
     expect(html.stdout.startsWith('<script>var utfpack=')).toBe(true);
     const data = script.stdout.slice(decoder.length + 1);
@@ -443,25 +522,29 @@ describe('CLI pack output shapes', () => {
     );
   });
 
-  test('--no-decoder leaves the decoder out of script and html', () => {
-    const script = run([
-      'pack', file, '--emit', 'script', '--codec', 'deflate', '--no-decoder',
-    ]);
+  test('script and html are data only by default; --no-decoder, --served and --cdn are gone', () => {
+    const script = run(['pack', file, '--emit', 'script', '--codec', 'deflate']);
     expect(script.status, script.stderr).toBe(0);
     expect(script.stdout).toMatch(
-      /^globalThis\.utfpackData=utfpack\.unpack\("[^"\\\n]*"\);\n$/,
+      /^globalThis\.utfpackData=utfpack\.unpack\("[A-C][^"\\\n]*"\);\n$/,
     );
-    const html = run([
-      'pack', file, '--emit', 'html', '--codec', 'deflate', '--no-decoder',
-    ]);
+    const html = run(['pack', file, '--emit', 'html', '--codec', 'deflate']);
     expect(html.status, html.stderr).toBe(0);
     expect(html.stdout).toBe(`<script>${script.stdout.slice(0, -1)}</script>\n`);
 
-    for (const emit of ['module', 'string']) {
-      const bad = run(['pack', file, '--emit', emit, '--no-decoder']);
-      expect(bad.status, emit).toBe(1);
-      expect(bad.stderr).toMatch(/^utfpack: --no-decoder needs --emit script or html/);
+    for (const [option, ...value] of [
+      ['--no-decoder'],
+      ['--served', 'gzip'],
+      ['--cdn', 'https://example.com/utfpack'],
+    ]) {
+      const bad = run(['pack', file, '--emit', 'html', option!, ...value]);
+      expect(bad.status, option).toBe(1);
+      expect(bad.stdout, option).toBe('');
+      expect(bad.stderr, option).toBe(`utfpack: unknown option ${option}\n`);
     }
+    const cdn = run(['cdn', '--entry', 'utfpack']);
+    expect(cdn.status).toBe(1);
+    expect(cdn.stderr).toBe('utfpack: unknown command: cdn\n');
   });
 
   test('--name and --global', () => {
@@ -476,6 +559,7 @@ describe('CLI pack output shapes', () => {
       'doc',
       '--global',
       'up',
+      '--embed-decoder',
     ]);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.startsWith('var up=')).toBe(true);
@@ -506,7 +590,7 @@ describe('CLI pack output shapes', () => {
       'utfpack: --name is the same as the decoder global name: utfpack\n',
     );
     const sameCustom = run([
-      'pack', file, '--emit', 'html', '--name', 'x', '--global', 'x',
+      'pack', file, '--emit', 'html', '--name', 'x', '--global', 'x', '--embed-decoder',
     ]);
     expect(sameCustom.status).toBe(1);
     expect(sameCustom.stderr).toContain('same as the decoder global name: x');
@@ -578,9 +662,9 @@ describe('CLI pack scenes', () => {
     `one=${join(source, 'a.txt')}`,
   ];
 
-  test('two scenes with a decoder', async () => {
+  test('two scenes with an embedded decoder', async () => {
     const out = join(root, 'scenes.html');
-    const result = run(['pack', ...sceneArgs, '-o', out, '--codec', 'deflate']);
+    const result = run(['pack', ...sceneArgs, '-o', out, '--codec', 'deflate', '--embed-decoder']);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toMatch(/codec=deflate format=\w+ entry=\S+ decoder=\d+ scenes: docs=\d+ one=\d+/);
     const html = readFileSync(out, 'utf8');
@@ -591,10 +675,11 @@ describe('CLI pack scenes', () => {
     expect(html.split('<script>').length - 1).toBe(3);
   });
 
-  test('--no-decoder omits the decoder; --emit script; --global; --sync', () => {
-    const html = run(['pack', ...sceneArgs, '--no-decoder', '--codec', 'deflate']);
+  test('scenes are data only by default; --emit script; --global; --sync', () => {
+    const html = run(['pack', ...sceneArgs, '--codec', 'deflate']);
     expect(html.status, html.stderr).toBe(0);
     expect(html.stdout).not.toContain('var utfpack=');
+    expect(html.stdout).not.toContain('<script src=');
     expect(html.stdout.split('<script>').length - 1).toBe(2);
 
     const script = run([
@@ -605,6 +690,7 @@ describe('CLI pack scenes', () => {
       '--global',
       'g',
       '--sync',
+      '--embed-decoder',
     ]);
     expect(script.status, script.stderr).toBe(0);
     expect(script.stdout.startsWith('var g=')).toBe(true);
@@ -643,11 +729,6 @@ describe('CLI pack scenes', () => {
     }
   });
 
-  test('--no-decoder without --emit script or html exits with code 1', () => {
-    const result = run(['pack', join(source, 'a.txt'), '--no-decoder']);
-    expect(result.status).toBe(1);
-  });
-
   test('a scene named like a reserved word or like --global exits with code 1', () => {
     for (const bad of ['utfpack', 'class', '__proto__', 'location', 'globalThis']) {
       const result = run(['pack', '--scene', `${bad}=${source}`, '--scene', `b=${source}`]);
@@ -658,12 +739,12 @@ describe('CLI pack scenes', () => {
     }
     const ok = run([
       'pack', '--scene', `utfpack=${source}`, '--scene', `b=${source}`,
-      '--global', 'dec', '--codec', 'deflate',
+      '--global', 'dec', '--codec', 'deflate', '--embed-decoder',
     ]);
     expect(ok.status, ok.stderr).toBe(0);
     expect(ok.stdout).toContain('<script>globalThis.utfpack=dec.unpack("');
     const sameGlobal = run([
-      'pack', '--scene', `g=${source}`, '--scene', `b=${source}`, '--global', 'g',
+      'pack', '--scene', `g=${source}`, '--scene', `b=${source}`, '--global', 'g', '--embed-decoder',
     ]);
     expect(sameGlobal.status).toBe(1);
     expect(sameGlobal.stderr).toContain('same as the decoder global name: g');
@@ -681,5 +762,140 @@ describe('CLI pack scenes', () => {
     const result = run([...['pack'], ...sceneArgs, '--codec', 'deflate', '--sync']);
     expect(result.status).toBe(1);
     expect(result.stderr).toBe('utfpack: --sync needs the lzma codec\n');
+  });
+});
+
+describe('CLI defaults: data only, dense allowed', () => {
+  const file = join(source, 'a.txt');
+
+  test('pack writes a module that exports the string: no import, no URL', () => {
+    const r = run(['pack', file]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^export default "[A-F][^"]*";\n$/s);
+    expect(r.stdout).not.toContain('import');
+    expect(r.stdout).not.toContain('://');
+  });
+
+  test('--embed-decoder writes a module that imports the package entry of the format', () => {
+    const fixed = ['--codec', 'deflate', '--format', 'base64'];
+    const embed = run(['pack', file, '--embed-decoder', ...fixed]);
+    expect(embed.status, embed.stderr).toBe(0);
+    const string = run(['pack', file, '--string', ...fixed]).stdout;
+    expect(string[0]).toBe('B');
+    expect(embed.stdout).toBe(
+      `import{unpack}from"utfpack/base64";export default unpack(${JSON.stringify(string)});\n`,
+    );
+    expect(run(['pack', file, ...fixed]).stdout).toBe(
+      `export default ${JSON.stringify(string)};\n`,
+    );
+  });
+
+  test('--embed-decoder counts the decoder when choosing', () => {
+    const dir = join(root, 'records');
+    mkdirSync(dir, { recursive: true });
+    const rows = [];
+    let x = 7;
+    for (let i = 0; i < 100; i++) {
+      x = (x * 1103515245 + 12345) & 0x7fffffff;
+      rows.push({ id: i, name: `user${x % 500}`, email: `user${x % 500}@example.com`, score: (x >> 8) % 100 });
+    }
+    writeFileSync(join(dir, 'a.json'), JSON.stringify(rows, null, 1));
+    for (const emit of ['module', 'html']) {
+      const plain = run(['pack', dir, '--emit', emit]);
+      expect(plain.status, plain.stderr).toBe(0);
+      expect(plain.stderr, emit).toMatch(/codec=lzma /);
+      const embed = run(['pack', dir, '--emit', emit, '--embed-decoder']);
+      expect(embed.status, embed.stderr).toBe(0);
+      expect(embed.stderr, emit).toMatch(/codec=deflate /);
+    }
+  }, 120_000);
+
+  test('--emit html holds only the data script: no script src, no inline decoder', () => {
+    const r = run(['pack', file, '--emit', 'html']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^<script>globalThis\.utfpackData=utfpack\.unpack\("[A-F].*"\);<\/script>\n$/s);
+    expect(r.stdout).not.toContain('<script src=');
+    expect(r.stdout).not.toContain('var utfpack=');
+  });
+
+  test('--emit script holds only the data script', () => {
+    const r = run(['pack', file, '--emit', 'script', '--codec', 'deflate']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^globalThis\.utfpackData=utfpack\.unpack\("[^"\\\n]*"\);\n$/);
+  });
+
+  test('scene mode prints decoder=0 by default and the decoder size with --embed-decoder', () => {
+    const scenes = ['--scene', `one=${file}`, '--codec', 'deflate'];
+    const plain = run(['pack', ...scenes]);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stderr).toMatch(/decoder=0 /);
+    expect(plain.stdout.startsWith('<script>globalThis.one=utfpack.unpack(')).toBe(true);
+    expect(plain.stdout).not.toContain('<script src=');
+    const embed = run(['pack', ...scenes, '--embed-decoder']);
+    expect(embed.status, embed.stderr).toBe(0);
+    expect(embed.stderr).toMatch(/decoder=[1-9]\d* /);
+    expect(embed.stdout.startsWith('<script>var utfpack=')).toBe(true);
+  });
+
+  test('--global names the decoder the page defines; with --embed-decoder it renames the inline one', () => {
+    const dflt = run(['pack', file, '--emit', 'html', '--global', 'x']);
+    expect(dflt.status, dflt.stderr).toBe(0);
+    expect(dflt.stdout).toMatch(/^<script>globalThis\.utfpackData=x\.unpack\(.*\);<\/script>\n$/s);
+    expect(dflt.stdout).not.toContain('<script src=');
+    expect(dflt.stdout).not.toContain('var x=');
+    const embed = run(['pack', file, '--emit', 'html', '--global', 'x', '--embed-decoder']);
+    expect(embed.status, embed.stderr).toBe(0);
+    expect(embed.stdout.startsWith('<script>var x=')).toBe(true);
+    const script = run(['pack', file, '--emit', 'script', '--global', 'x']);
+    expect(script.status, script.stderr).toBe(0);
+    expect(script.stdout).toContain('x.unpack(');
+  });
+
+  test('--csp prints one sha256 per inline script and needs --emit html', () => {
+    const plain = run(['pack', file, '--emit', 'html', '--csp']);
+    expect(plain.status, plain.stderr).toBe(0);
+    const hashes = (text: string): string[] =>
+      text.split('\n').filter((line) => line.startsWith("'sha256-"));
+    expect(hashes(plain.stderr)).toHaveLength(1);
+    const embed = run(['pack', file, '--emit', 'html', '--csp', '--embed-decoder']);
+    expect(embed.status, embed.stderr).toBe(0);
+    expect(hashes(embed.stderr)).toHaveLength(2);
+    for (const emit of ['module', 'string', 'script']) {
+      const bad = run(['pack', file, '--emit', emit, '--csp']);
+      expect(bad.status, emit).toBe(1);
+      expect(bad.stderr, emit).toBe(`utfpack: --csp needs --emit html, not ${emit}\n`);
+    }
+  });
+
+  test('--ascii with --format dense fails', () => {
+    const r = run(['pack', file, '--ascii', '--format', 'dense']);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toBe('utfpack: --ascii cannot be combined with --format dense\n');
+  });
+
+  test('--ascii keeps dense out of auto selection; the default may choose it', () => {
+    const big = join(root, 'big-japanese');
+    mkdirSync(big, { recursive: true });
+    const rnd = mulberry32(0x51ed270b);
+    // Multibyte sample: Japanese words (3-byte UTF-8) so the generated text exercises non-ASCII encoding
+    const words = ['吾輩', '猫', '名前', 'まだ', '無い', 'どこ', '生まれ', '記憶', 'する', 'こと', 'ある', '日本', '東京', '学生', '先生', '人間'];
+    let text = '';
+    while (Buffer.byteLength(text) < 240 * 1024) text += words[Math.floor(rnd() * words.length)];
+    writeFileSync(join(big, 'big.txt'), text);
+    const dflt = run(['pack', big, '--emit', 'string']);
+    expect(dflt.status, dflt.stderr).toBe(0);
+    expect(dflt.stderr).toMatch(/format=dense /);
+    const ascii = run(['pack', big, '--emit', 'string', '--ascii']);
+    expect(ascii.status, ascii.stderr).toBe(0);
+    expect(ascii.stderr).not.toMatch(/format=dense /);
+    expect(/^[\x20-\x7e]*$/.test(ascii.stdout)).toBe(true);
+  }, 120_000);
+
+  test('--utf8 is an unknown option', () => {
+    const r = run(['pack', file, '--utf8']);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toBe('utfpack: unknown option --utf8\n');
   });
 });

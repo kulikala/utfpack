@@ -1,9 +1,4 @@
-import {
-  brotliCompressSync,
-  constants,
-  gzipSync,
-  inflateRawSync,
-} from 'node:zlib';
+import { inflateRawSync } from 'node:zlib';
 import {
   existsSync,
   lstatSync,
@@ -18,17 +13,16 @@ import { decode91 } from './base91.ts';
 import { unpackContainer } from './container.ts';
 import type { Unpacked } from './container.ts';
 import { decodeBytes } from './engine.ts';
+import { MARKERS, fromBase64 } from './entries.ts';
 import { lzmaDecode } from './lzma.ts';
 import {
   DECODER_BYTES,
+  ENTRIES,
   GLOBAL_DECODER_BYTES,
   checkIdentifier,
   checkNotGlobal,
-  cdnBase,
-  cdnImportMap,
-  cdnTag,
-  cdnUrl,
   cspHashes,
+  decoderFile,
   decoderScript,
   emit,
   emitScenes,
@@ -36,18 +30,10 @@ import {
   packScenes,
   sri,
 } from './pack.ts';
-import type { CdnKind } from './pack.ts';
-import type { RealCodec, RealFormat, Served } from './pack.ts';
+import type { RealCodec, RealFormat, SriKind } from './pack.ts';
 import { dense } from './profiles.ts';
 
-const ENTRY_NAMES = new Set([
-  'utfpack',
-  'utfpack/base64',
-  'utfpack/dense',
-  'utfpack/lzma',
-  'utfpack/lzma-base64',
-  'utfpack/lzma-dense',
-]);
+const ENTRY_NAMES = new Set(ENTRIES);
 
 const EMIT_MODES = new Set(['module', 'string', 'script', 'html']);
 
@@ -58,16 +44,91 @@ type Parsed = {
   flags: Set<string>;
 };
 
+interface HelpCommand {
+  usage: string[];
+  options: [string, string][];
+}
+
+const HELP: Record<string, HelpCommand> = {
+  pack: {
+    usage: [
+      'utfpack pack <paths…> [options]',
+      'utfpack pack --scene <name>=<path> --scene <name>=<path> … [options]',
+    ],
+    options: [
+      ['<paths…>', 'files or folders to pack (folders are read recursively)'],
+      ['-o <file>', 'output file (default: stdout)'],
+      ['--base <dir>', 'names are relative to <dir> (default: the parent of each path,'],
+      ['', 'so a single file is stored under its own name)'],
+      ['--codec <name>', 'auto | deflate | lzma (default: auto, the smaller result)'],
+      ['--format <name>', 'auto | base91 | base64 | dense (default: auto, the smallest)'],
+      ['--ascii', 'ASCII-only output: leave dense out'],
+      ['--emit <mode>', 'module | string | script | html (default: module; --scene: html)'],
+      ['--string', 'print the bare packed string (same as --emit string)'],
+      ['--name <ident>', 'script/html: name of the data global (default: utfpackData)'],
+      ['--global <ident>', 'script/html: name of the decoder global (default: utfpack)'],
+      ['--sync', 'script/html: use unpackSync instead of unpack (lzma only)'],
+      ['--embed-decoder', 'module: import the single-format decoder (bundler), size counted;'],
+      ['', 'script/html: write the decoder in front of the data'],
+      ['--csp', 'print the sha256 of the inline scripts to stderr (html only)'],
+      ['--scene <name>=<path>', 'pack a named scene; repeat for several (emit script or html;'],
+      ['', 'not with paths, --base, --name or --string)'],
+    ],
+  },
+  decoder: {
+    usage: ['utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <file>]'],
+    options: [
+      ['--entry <entry>', 'required: utfpack, utfpack/base91, utfpack/base64, utfpack/dense,'],
+      ['', 'utfpack/lzma, utfpack/lzma-base64 or utfpack/lzma-dense'],
+      ['--emit <mode>', 'script | html (default: script; html wraps it in <script>)'],
+      ['--global <ident>', 'name of the decoder global (default: utfpack)'],
+      ['-o <file>', 'output file (default: stdout)'],
+    ],
+  },
+  sri: {
+    usage: ['utfpack sri [--entry <entry>]… [--kind js|mjs]'],
+    options: [
+      ['--entry <entry>', 'decoder entry to list; repeat for several (default: all entries)'],
+      ['--kind <kind>', 'js | mjs (default: both)'],
+    ],
+  },
+  unpack: {
+    usage: ['utfpack unpack <file> -d <dir>'],
+    options: [
+      ['<file>', 'output of utfpack pack (module, script, html) or a plain packed string'],
+      ['-d <dir>', 'required: directory to write the files into'],
+    ],
+  },
+  stats: {
+    usage: ['utfpack stats <paths…> [--base <dir>]'],
+    options: [
+      ['<paths…>', 'files or folders to measure'],
+      ['--base <dir>', 'names are relative to <dir> (default: parent of each path)'],
+    ],
+  },
+  skill: {
+    usage: ['utfpack skill [--dir <skills dir>]'],
+    options: [
+      ['--dir <skills dir>', 'write <dir>/utfpack/SKILL.md (default: print to stdout)'],
+    ],
+  },
+};
+
+function commandHelp(command: string): string {
+  const help = HELP[command]!;
+  const lines = ['usage:', ...help.usage.map((line) => `  ${line}`), ''];
+  lines.push('options:');
+  for (const [name, text] of help.options) lines.push(`  ${name.padEnd(22)} ${text}`.trimEnd());
+  return lines.join('\n');
+}
+
 function usage(): string {
   return [
     'usage:',
-    '  utfpack pack <paths…> [-o <out.js>] [--base <dir>] [--codec auto|deflate|lzma] [--format auto|base91|base64|dense] [--served none|gzip|brotli] [--utf8] [--emit module|string|script|html] [--string] [--name <ident>] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp]',
-    '  utfpack pack --scene <name>=<path> --scene <name>=<path> … [-o <out.html>] [--emit script|html] [--global <ident>] [--sync] [--no-decoder] [--cdn jsdelivr|unpkg|<url>] [--csp] [--codec …] [--format …] [--served …] [--utf8]',
-    '  utfpack decoder --entry <entry> [--emit script|html] [--global <ident>] [-o <out>]',
-    '  utfpack cdn --entry <entry> [--base jsdelivr|unpkg|<url>] [--emit tag|importmap|url|sri] [--kind js|mjs] [--csp]',
-    '  utfpack unpack <file> -d <dir> [--entry <name>]',
-    '  utfpack stats <paths…> [--base <dir>]',
-    '  utfpack skill [--dir <skills dir>]',
+    ...Object.values(HELP).flatMap((help) => help.usage.map((line) => `  ${line}`)),
+    '  utfpack --version',
+    '',
+    'Run `utfpack <command> --help` for the options of a command.',
   ].join('\n');
 }
 
@@ -147,7 +208,35 @@ function skipSymlink(path: string): void {
   process.stderr.write(`utfpack: skipping symlink: ${path}\n`);
 }
 
-function walk(dir: string, out: string[], exclude: string | undefined): void {
+/** The output file, so that a later run does not pack its own output. */
+interface Exclude {
+  path: string;
+  /** device and inode of the output file when it exists (catches symlinks and case-insensitive paths) */
+  id: string | undefined;
+}
+
+function fileId(path: string): string | undefined {
+  try {
+    const stat = statSync(path, { bigint: true });
+    // some file systems report 0 for every file; then only the path is compared
+    return stat.ino === 0n ? undefined : `${stat.dev}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function makeExclude(output: string | undefined): Exclude | undefined {
+  if (output === undefined) return undefined;
+  return { path: resolve(output), id: fileId(output) };
+}
+
+function isExcluded(path: string, exclude: Exclude | undefined): boolean {
+  if (exclude === undefined) return false;
+  if (resolve(path) === exclude.path) return true;
+  return exclude.id !== undefined && fileId(path) === exclude.id;
+}
+
+function walk(dir: string, out: string[], exclude: Exclude | undefined): void {
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
     compareStrings(a.name, b.name),
   );
@@ -158,7 +247,7 @@ function walk(dir: string, out: string[], exclude: string | undefined): void {
     } else if (entry.isDirectory()) {
       walk(path, out, exclude);
     } else if (entry.isFile()) {
-      if (exclude === undefined || resolve(path) !== exclude) out.push(path);
+      if (!isExcluded(path, exclude)) out.push(path);
     }
   }
 }
@@ -179,7 +268,7 @@ function decodeText(data: Uint8Array): string | undefined {
 function collect(
   paths: string[],
   baseOption: string | undefined,
-  exclude?: string,
+  exclude?: Exclude,
 ): Collected[] {
   if (paths.length === 0) fail('no input paths');
   const explicitBase = baseOption === undefined ? undefined : resolve(baseOption);
@@ -198,7 +287,10 @@ function collect(
     const files: string[] = [];
     if (stat.isDirectory()) walk(absolute, files, exclude);
     else if (stat.isFile()) {
-      if (exclude === undefined || absolute !== exclude) files.push(absolute);
+      if (isExcluded(absolute, exclude)) {
+        fail(`the output file is also an input: ${input}`);
+      }
+      files.push(absolute);
     } else fail(`not a regular file or directory: ${input}`);
 
     for (const file of files) {
@@ -219,9 +311,19 @@ function collect(
   return found;
 }
 
+/** Sets an own enumerable property, also for names such as `__proto__`. */
+function setOwn<T>(record: Record<string, T>, name: string, value: T): void {
+  Object.defineProperty(record, name, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function asRecord(files: Collected[]): Record<string, Uint8Array> {
   const record: Record<string, Uint8Array> = {};
-  for (const file of files) record[file.name] = file.data;
+  for (const file of files) setOwn(record, file.name, file.data);
   return record;
 }
 
@@ -230,7 +332,7 @@ function textRecord(files: Collected[]): Record<string, string> | undefined {
   for (const file of files) {
     const text = decodeText(file.data);
     if (text === undefined) return undefined;
-    record[file.name] = text;
+    setOwn(record, file.name, text);
   }
   return record;
 }
@@ -238,19 +340,7 @@ function textRecord(files: Collected[]): Record<string, string> | undefined {
 interface AsisSizes {
   utf8: number;
   ascii: number;
-  gzip: number;
-  brotli: number;
   notMinified: boolean;
-}
-
-function gzipBytes(bytes: Uint8Array): number {
-  return gzipSync(bytes, { level: 9 }).length;
-}
-
-function brotliBytes(bytes: Uint8Array): number {
-  return brotliCompressSync(bytes, {
-    params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length;
 }
 
 async function asisSizes(source: string): Promise<AsisSizes> {
@@ -258,14 +348,8 @@ async function asisSizes(source: string): Promise<AsisSizes> {
   try {
     esbuild = await import('esbuild');
   } catch {
-    const bytes = Buffer.from(source, 'utf8');
-    return {
-      utf8: bytes.length,
-      ascii: bytes.length,
-      gzip: gzipBytes(bytes),
-      brotli: brotliBytes(bytes),
-      notMinified: true,
-    };
+    const bytes = Buffer.byteLength(source, 'utf8');
+    return { utf8: bytes, ascii: bytes, notMinified: true };
   }
   const utf8 = esbuild.transformSync(source, {
     minify: true,
@@ -278,12 +362,9 @@ async function asisSizes(source: string): Promise<AsisSizes> {
     loader: 'js',
     format: 'esm',
   }).code;
-  const bytes = Buffer.from(utf8, 'utf8');
   return {
-    utf8: bytes.length,
+    utf8: Buffer.byteLength(utf8, 'utf8'),
     ascii: Buffer.byteLength(ascii, 'utf8'),
-    gzip: gzipBytes(bytes),
-    brotli: brotliBytes(bytes),
     notMinified: false,
   };
 }
@@ -294,55 +375,35 @@ function asisSource(files: Collected[]): string | undefined {
   return `export default ${JSON.stringify(texts)};`;
 }
 
-// --codec・--format・--served を検査して返す。--sync は LZMA の入口にしかないので、
-// script / html（scriptOutput）で codec の指定が無ければ LZMA に絞り、deflate との組み合わせは
-// 圧縮の前に断る。module / string では --sync は使われない。
+// Validate and return --codec and --format. --sync only applies to LZMA strings, so for
+// script / html (scriptOutput) with no codec given it narrows to LZMA, and a combination with deflate is
+// rejected before compression. --sync is not used for module / string.
 function packChoices(
   parsed: Parsed,
   scriptOutput: boolean,
-): { codec: RealCodec | 'auto'; format: RealFormat | 'auto'; served: Served } {
+): { codec: RealCodec | 'auto'; format: RealFormat | 'auto' } {
   const sync = scriptOutput && parsed.flags.has('--sync');
   const codec = (parsed.values.get('--codec') ??
     (sync ? 'lzma' : 'auto')) as RealCodec | 'auto';
   const format = (parsed.values.get('--format') ?? 'auto') as RealFormat | 'auto';
-  const served = (parsed.values.get('--served') ?? 'none') as Served;
   if (!['auto', 'deflate', 'lzma'].includes(codec)) fail(`unknown codec: ${codec}`);
   if (!['auto', 'base91', 'base64', 'dense'].includes(format)) {
     fail(`unknown format: ${format}`);
   }
-  if (!['none', 'gzip', 'brotli'].includes(served)) fail(`unknown served: ${served}`);
+  if (parsed.flags.has('--ascii') && format === 'dense') {
+    fail('--ascii cannot be combined with --format dense');
+  }
   if (sync && codec !== 'lzma' && codec !== 'auto') {
     fail('--sync needs the lzma codec');
   }
-  return { codec, format, served };
+  return { codec, format };
 }
 
-// --cdn と --csp の組み合わせを、圧縮の前に検査する。cdn は html と module だけ、
-// 復号器をインラインにしない指定（--no-decoder）や --global とは両立しない。
-// --csp はインラインの script を持つ html だけ。戻り値は解決した --cdn の基底 URL。
-function checkCdnOptions(parsed: Parsed, mode: string): string | undefined {
-  const cdn = parsed.values.get('--cdn');
-  if (cdn !== undefined) {
-    if (mode !== 'html' && mode !== 'module') {
-      fail(
-        `--cdn needs --emit html or module, not ${mode}` +
-          (mode === 'script'
-            ? ' (a classic script cannot load another script synchronously)'
-            : ''),
-      );
-    }
-    if (mode === 'html' && parsed.flags.has('--no-decoder')) {
-      fail('--cdn cannot be combined with --no-decoder');
-    }
-    if (mode === 'html' && parsed.values.has('--global')) {
-      fail('--cdn cannot be combined with --global (the CDN file defines utfpack)');
-    }
-    cdnBase(cdn);
-  }
+// --csp prints the sha256 of the inline script, so it can only be attached to html output.
+function checkCsp(parsed: Parsed, mode: string): void {
   if (parsed.flags.has('--csp') && mode !== 'html') {
     fail(`--csp needs --emit html, not ${mode}`);
   }
-  return cdn;
 }
 
 function writeCsp(parsed: Parsed, content: string): void {
@@ -365,12 +426,13 @@ async function commandPackScenes(
   if (emitValue !== 'script' && emitValue !== 'html') {
     fail(`--scene needs --emit script or html, not ${emitValue}`);
   }
-  const { codec, format, served } = packChoices(parsed, true);
+  const { codec, format } = packChoices(parsed, true);
   const global = parsed.values.get('--global');
   if (global !== undefined) checkIdentifier(global, '--global');
-  const cdn = checkCdnOptions(parsed, emitValue);
+  checkCsp(parsed, emitValue);
+  const embed = parsed.flags.has('--embed-decoder');
 
-  const exclude = output === undefined ? undefined : resolve(output);
+  const exclude = makeExclude(output);
   const record: Record<string, Record<string, Uint8Array>> = {};
   for (const spec of scenes) {
     const eq = spec.indexOf('=');
@@ -396,18 +458,15 @@ async function commandPackScenes(
   const result = await packScenes(record, {
     codec,
     format,
-    served,
-    utf8: parsed.flags.has('--utf8'),
+    ascii: parsed.flags.has('--ascii'),
     emit: emitValue,
-    cdn: cdn !== undefined,
+    embedDecoder: embed,
   });
-  const withDecoder = !parsed.flags.has('--no-decoder');
   const sync = parsed.flags.has('--sync');
   const content = await emitScenes(result, emitValue, {
     ...(global === undefined ? {} : { global }),
-    ...(cdn === undefined ? {} : { cdn }),
     sync,
-    decoder: withDecoder,
+    embedDecoder: embed,
   });
   if (output === undefined) {
     process.stdout.write(content);
@@ -415,8 +474,7 @@ async function commandPackScenes(
     writeFileSync(output, content);
   }
 
-  const decoderBytes =
-    withDecoder && cdn === undefined ? GLOBAL_DECODER_BYTES[result.entry]!.min : 0;
+  const decoderBytes = embed ? GLOBAL_DECODER_BYTES[result.entry]! : 0;
   const sceneBytes = Object.entries(result.strings)
     .map(([name, string]) => `${name}=${Buffer.byteLength(string, 'utf8')}`)
     .join(' ');
@@ -434,14 +492,12 @@ async function commandPack(args: string[]): Promise<void> {
       '--base',
       '--codec',
       '--format',
-      '--served',
       '--emit',
       '--name',
       '--global',
       '--scene',
-      '--cdn',
     ]),
-    new Set(['--utf8', '--string', '--sync', '--no-decoder', '--csp']),
+    new Set(['--ascii', '--string', '--sync', '--embed-decoder', '--csp']),
   );
   const output = parsed.values.get('-o');
   const scenes = parsed.lists.get('--scene');
@@ -463,13 +519,10 @@ async function commandPack(args: string[]): Promise<void> {
     | 'script'
     | 'html';
   const scriptOutput = mode === 'script' || mode === 'html';
-  if (parsed.flags.has('--no-decoder') && !scriptOutput) {
-    fail('--no-decoder needs --emit script or html');
-  }
-  const { codec, format, served } = packChoices(parsed, scriptOutput);
-  const cdn = checkCdnOptions(parsed, mode);
+  const { codec, format } = packChoices(parsed, scriptOutput);
+  checkCsp(parsed, mode);
 
-  // --name と --global は script / html のときだけ使う（そのときだけ検査する）
+  // --name and --global are used only for script / html (validated only then)
   const name = parsed.values.get('--name');
   const global = parsed.values.get('--global');
   if (scriptOutput) {
@@ -481,23 +534,22 @@ async function commandPack(args: string[]): Promise<void> {
   const files = collect(
     parsed.positional,
     parsed.values.get('--base'),
-    output === undefined ? undefined : resolve(output),
+    makeExclude(output),
   );
+  if (files.length === 0) fail('no files to pack');
   const result = await pack(asRecord(files), {
     codec,
     format,
-    served,
-    utf8: parsed.flags.has('--utf8'),
+    ascii: parsed.flags.has('--ascii'),
     emit: mode,
-    cdn: cdn !== undefined,
+    embedDecoder: parsed.flags.has('--embed-decoder'),
   });
 
   const content = await emit(result, mode, {
     ...(name === undefined ? {} : { name }),
     ...(global === undefined ? {} : { global }),
-    ...(cdn === undefined ? {} : { cdn }),
     sync: parsed.flags.has('--sync'),
-    decoder: !parsed.flags.has('--no-decoder'),
+    embedDecoder: parsed.flags.has('--embed-decoder'),
   });
   if (output === undefined) {
     process.stdout.write(content);
@@ -517,52 +569,22 @@ async function commandPack(args: string[]): Promise<void> {
   writeCsp(parsed, content);
 }
 
-const CDN_EMITS = new Set(['tag', 'importmap', 'url', 'sri']);
-
-async function commandCdn(args: string[]): Promise<void> {
-  const parsed = parseArgs(
-    args,
-    new Set(['--entry', '--base', '--emit', '--kind']),
-    new Set(['--csp']),
-  );
-  if (parsed.positional.length > 0) fail('cdn takes no input paths');
-  const entries = parsed.lists.get('--entry');
-  if (entries === undefined) fail('cdn needs --entry <entry>');
+// Prints one line per dist/cdn file as "<file name> sha384-...". The value belongs to the file and is
+// the same whichever host serves it. Without --entry all entries are listed; without --kind both .js and .mjs.
+async function commandSri(args: string[]): Promise<void> {
+  const parsed = parseArgs(args, new Set(['--entry', '--kind']), new Set());
+  if (parsed.positional.length > 0) fail('sri takes no input paths');
+  const entries = parsed.lists.get('--entry') ?? ENTRIES;
   for (const entry of entries) {
     if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
   }
-  const base = parsed.values.get('--base') ?? 'jsdelivr';
-  const mode = parsed.values.get('--emit') ?? 'tag';
-  if (!CDN_EMITS.has(mode)) fail(`unknown cdn emit: ${mode}`);
-  const kind = parsed.values.get('--kind') ?? 'js';
-  if (kind !== 'js' && kind !== 'mjs') fail(`unknown kind: ${kind}`);
-  if (mode !== 'importmap' && entries.length > 1) {
-    fail(`--emit ${mode} takes one --entry`);
-  }
-  if (mode === 'tag' && kind !== 'js') fail('--emit tag is the classic .js file; --kind mjs does not apply');
-  if (mode === 'importmap' && parsed.values.has('--kind')) {
-    fail('--emit importmap always uses the .mjs files; --kind does not apply');
-  }
-  if (parsed.flags.has('--csp') && mode !== 'importmap') {
-    fail(`--csp needs --emit importmap, not ${mode}`);
-  }
-  const entry = entries[0]!;
-  switch (mode) {
-    case 'tag':
-      process.stdout.write(cdnTag(entry, base));
-      break;
-    case 'importmap': {
-      const map = cdnImportMap(entries, base);
-      process.stdout.write(map);
-      if (parsed.flags.has('--csp')) writeCsp(parsed, map);
-      break;
+  const kind = parsed.values.get('--kind');
+  if (kind !== undefined && kind !== 'js' && kind !== 'mjs') fail(`unknown kind: ${kind}`);
+  const kinds: SriKind[] = kind === undefined ? ['js', 'mjs'] : [kind];
+  for (const entry of new Set(entries)) {
+    for (const k of kinds) {
+      process.stdout.write(`${decoderFile(entry, k)} ${sri(entry, k)}\n`);
     }
-    case 'url':
-      process.stdout.write(`${cdnUrl(base, entry, kind as CdnKind)}\n`);
-      break;
-    case 'sri':
-      process.stdout.write(`${sri(entry, kind as CdnKind)}\n`);
-      break;
   }
 }
 
@@ -612,28 +634,20 @@ async function commandSkill(args: string[]): Promise<void> {
   process.stdout.write(`${file}\n`);
 }
 
-function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
-  const buffer = Buffer.from(value, 'base64');
-  return new Uint8Array(buffer);
-}
-
-function decodePayload(entry: string, value: string): Uint8Array<ArrayBuffer> {
-  switch (entry) {
-    case 'utfpack':
-      return new Uint8Array(inflateRawSync(decode91(value)));
-    case 'utfpack/base64':
-      return new Uint8Array(inflateRawSync(base64ToBytes(value)));
-    case 'utfpack/dense':
-      return new Uint8Array(inflateRawSync(decodeBytes(dense, value)));
-    case 'utfpack/lzma':
-      return lzmaDecode(decode91(value));
-    case 'utfpack/lzma-base64':
-      return lzmaDecode(base64ToBytes(value));
-    case 'utfpack/lzma-dense':
-      return lzmaDecode(decodeBytes(dense, value));
-    default:
-      fail(`unknown entry: ${entry}`);
+/** The container bytes of a packed string; the marker says how to decode it. */
+function decodePayload(string: string): Uint8Array<ArrayBuffer> {
+  const marker = string === '' ? -1 : MARKERS.indexOf(string[0]!);
+  if (marker < 0) {
+    fail('not a utfpack string: it does not start with a format marker (A to F)');
   }
+  const text = string.slice(1);
+  const data =
+    marker % 3 === 0
+      ? decode91(text)
+      : marker % 3 === 1
+        ? fromBase64(text) // atob, as strict as the browser decoder
+        : decodeBytes(dense, text);
+  return marker > 2 ? lzmaDecode(data) : new Uint8Array(inflateRawSync(data));
 }
 
 function validateNames(names: string[]): void {
@@ -672,32 +686,60 @@ function validateNames(names: string[]): void {
   }
 }
 
-const MODULE_RE =
-  /^\s*import\s*\{\s*unpack\s*\}\s*from\s*"([^"]+)"\s*;\s*export\s+default\s+unpack\s*\(\s*("(?:[^"\\]|\\.)*")\s*\)\s*;?\s*$/s;
+const JSON_STRING = String.raw`"(?:[^"\\]|\\.)*"`;
+
+// pack module output: the data-only form and the --embed-decoder form
+const MODULE_DATA_RE = new RegExp(String.raw`^\s*export\s+default\s+(${JSON_STRING})\s*;?\s*$`, 's');
+const MODULE_IMPORT_RE = new RegExp(
+  String.raw`^\s*import\s*\{\s*unpack\s*\}\s*from\s*"[^"]+"\s*;\s*export\s+default\s+unpack\s*\(\s*(${JSON_STRING})\s*\)\s*;?\s*$`,
+  's',
+);
+// One line of data in script / html output (html wraps it in <script>...</script>)
+const DATA_LINE_RE = new RegExp(
+  String.raw`^globalThis\.[A-Za-z_$][A-Za-z0-9_$]*=[A-Za-z_$][A-Za-z0-9_$]*\.unpack(?:Sync)?\((${JSON_STRING})\);$`,
+);
+
+/**
+ * The packed string in a file written by pack: a module (both forms), script or
+ * html output with one data script, or the plain string.
+ */
+function packedString(source: string): string {
+  const module = MODULE_DATA_RE.exec(source) ?? MODULE_IMPORT_RE.exec(source);
+  if (module !== null) return JSON.parse(module[1]!) as string;
+
+  // no format uses a double quote, and every output of pack but the plain string has one
+  if (!source.includes('"')) {
+    // an editor may add a line break at the end; no format uses \r or \n
+    return source.replace(/[\r\n]+$/, '');
+  }
+  const found: string[] = [];
+  for (const raw of source.split('\n')) {
+    const html = /^<script>(.*)<\/script>$/.exec(raw);
+    const line = html === null ? raw : html[1]!;
+    // the inline decoder (--embed-decoder) and empty lines
+    if (line === '' || /^var [A-Za-z_$][A-Za-z0-9_$]*=\(\(\)=>\{/.test(line)) continue;
+    const data = DATA_LINE_RE.exec(line);
+    if (data === null) {
+      fail('unpack reads a file written by pack (module, script or html output) or a plain string');
+    }
+    found.push(JSON.parse(data[1]!) as string);
+  }
+  if (found.length !== 1) {
+    fail(`unpack takes a file with one data string, not ${found.length}`);
+  }
+  return found[0]!;
+}
 
 async function commandUnpack(args: string[]): Promise<void> {
-  const parsed = parseArgs(args, new Set(['-d', '--entry']), new Set());
+  const parsed = parseArgs(args, new Set(['-d']), new Set());
   const input = parsed.positional[0];
   if (input === undefined) fail('unpack needs an input file');
   if (parsed.positional.length > 1) fail('unpack takes one input file');
   const outDir = parsed.values.get('-d');
   if (outDir === undefined) fail('unpack needs -d <dir>');
 
-  const source = readFileSync(input, 'utf8');
-  const match = MODULE_RE.exec(source);
-  let entry: string;
-  let string: string;
-  if (match !== null) {
-    entry = match[1]!;
-    string = JSON.parse(match[2]!) as string;
-  } else {
-    entry = parsed.values.get('--entry') ?? '';
-    if (entry === '') fail('plain string input needs --entry <name>');
-    string = source;
-  }
-  if (!ENTRY_NAMES.has(entry)) fail(`unknown entry: ${entry}`);
-
-  const decoded: Unpacked = unpackContainer(decodePayload(entry, string));
+  const string = packedString(readFileSync(input, 'utf8'));
+  const decoded: Unpacked = unpackContainer(decodePayload(string));
   const names = Object.keys(decoded);
   validateNames(names);
   for (const name of names) {
@@ -712,6 +754,7 @@ async function commandUnpack(args: string[]): Promise<void> {
 async function commandStats(args: string[]): Promise<void> {
   const parsed = parseArgs(args, new Set(['--base']), new Set());
   const files = collect(parsed.positional, parsed.values.get('--base'));
+  if (files.length === 0) fail('no files to pack');
   const record = asRecord(files);
 
   const codecs: RealCodec[] = ['deflate', 'lzma'];
@@ -721,25 +764,18 @@ async function commandStats(args: string[]): Promise<void> {
     label: string;
     stringBytes: number;
     decoder: number;
-    total: number;
-    gzip: number;
-    brotli: number;
   }
   const rows: Row[] = [];
 
   for (const codec of codecs) {
     for (const format of formats) {
-      const result = await pack(record, { codec, format, served: 'none' });
-      const bytes = Buffer.from(result.string, 'utf8');
+      const result = await pack(record, { codec, format });
       const decoder = DECODER_BYTES[result.entry];
       if (decoder === undefined) fail(`no decoder size for ${result.entry}`);
       rows.push({
         label: `${codec}/${format}`,
-        stringBytes: bytes.length,
-        decoder: decoder.min,
-        total: bytes.length + decoder.min,
-        gzip: gzipBytes(bytes) + decoder.gzip,
-        brotli: brotliBytes(bytes) + decoder.brotli,
+        stringBytes: Buffer.byteLength(result.string, 'utf8'),
+        decoder,
       });
     }
   }
@@ -747,43 +783,41 @@ async function commandStats(args: string[]): Promise<void> {
   const source = asisSource(files);
   const asis = source === undefined ? undefined : await asisSizes(source);
 
-  const header = [
-    'Candidate',
-    'String bytes',
-    'Decoder',
-    'Total',
-    'Total gzip -9',
-    'Total brotli 11',
-    'Total, non-ASCII escaped',
-  ];
+  const header = ['Candidate', 'String bytes', 'Decoder', 'Total', 'Total, non-ASCII escaped'];
   console.log(`| ${header.join(' | ')} |`);
   console.log(`|${header.map(() => '---').join('|')}|`);
   for (const row of rows) {
+    const total = row.stringBytes + row.decoder;
     console.log(
-      `| ${row.label} | ${row.stringBytes} | ${row.decoder} | ${row.total} | ${row.gzip} | ${row.brotli} | ${row.label.endsWith('/dense') ? '-' : row.total} |`,
+      `| ${row.label} | ${row.stringBytes} | ${row.decoder} | ${total} | ${row.label.endsWith('/dense') ? '-' : total} |`,
     );
   }
   if (asis === undefined) {
-    console.log(`| as-is | - | - | n/a | n/a | n/a | n/a |`);
+    console.log(`| as-is | n/a | - | n/a | n/a |`);
   } else {
     const note = asis.notMinified ? ' (not minified)' : '';
-    console.log(
-      `| as-is${note} | - | - | ${asis.utf8} | ${asis.gzip} | ${asis.brotli} | ${asis.ascii} |`,
-    );
+    console.log(`| as-is${note} | ${asis.utf8} | - | ${asis.utf8} | ${asis.ascii} |`);
   }
 }
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
-  if (args.includes('--help') || args.includes('-h')) {
-    process.stdout.write(usage() + '\n');
+  if (command === '--version' || command === '-v') {
+    const pkg = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { version: string };
+    process.stdout.write(pkg.version + '\n');
+    return;
+  }
+  if (args[0] === '--help' || args[0] === '-h' || args.at(-1) === '--help' || args.at(-1) === '-h') {
+    process.stdout.write((command !== undefined && command in HELP ? commandHelp(command) : usage()) + '\n');
     return;
   }
   if (command === 'pack') await commandPack(args);
   else if (command === 'unpack') await commandUnpack(args);
   else if (command === 'stats') await commandStats(args);
   else if (command === 'decoder') await commandDecoder(args);
-  else if (command === 'cdn') await commandCdn(args);
+  else if (command === 'sri') await commandSri(args);
   else if (command === 'skill') await commandSkill(args);
   else if (command === '--help' || command === '-h' || command === undefined) {
     process.stdout.write(usage() + '\n');

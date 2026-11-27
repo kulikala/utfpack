@@ -11,6 +11,7 @@ const empty = new Uint8Array(0);
 describe('container', () => {
   test('mixed text and binary entries', () => {
     const entries = [
+      // Multibyte sample: Japanese text with an emoji exercises non-ASCII text handling
       { name: 'readme.txt', data: encoder.encode('こんにちは世界 🙂\n') },
       { name: 'image.bin', data: binary },
       { name: 'data/file.txt', data: encoder.encode('a/b/c') },
@@ -33,6 +34,7 @@ describe('container', () => {
 
   test('names may contain Japanese, emoji, and slashes', () => {
     const names = [
+      // Multibyte sample: Japanese path segments
       '日本語/ファイル.txt',
       'emoji-🙂-name.bin',
       'a/b/c/d.json',
@@ -104,12 +106,27 @@ describe('container', () => {
       new Uint8Array([0x01, 0x01, 0x61, 0x08]),
       new Uint8Array([0x01, 0x01, 0x61, 0x02]),
       new Uint8Array([0x00, 0x00]),
+      // a declared length of 2^31 bytes (varint 2^32 = length * 2), longer than the data
+      new Uint8Array([0x01, 0x01, 0x61, 0x80, 0x80, 0x80, 0x80, 0x10]),
+      // the same name twice
+      new Uint8Array([0x02, 0x01, 0x61, 0x00, 0x01, 0x61, 0x00]),
     ];
     for (const input of corrupt) {
       expect(() => unpackContainer(input), Array.from(input).join(',')).toThrow(
         'utfpack: corrupt data',
       );
     }
+  });
+
+  test('a text entry or name that is not valid UTF-8 throws', () => {
+    // one text entry "a" whose single byte is 0xff
+    expect(() => unpackContainer(new Uint8Array([0x01, 0x01, 0x61, 0x03, 0xff]))).toThrow(
+      'utfpack: corrupt data',
+    );
+    // a name with the byte 0xff
+    expect(() => unpackContainer(new Uint8Array([0x01, 0x01, 0xff, 0x00]))).toThrow(
+      'utfpack: corrupt data',
+    );
   });
 
   test('property: random names and data round trip (0 to 50 entries)', () => {

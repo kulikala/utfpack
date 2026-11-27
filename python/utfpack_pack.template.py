@@ -2,11 +2,16 @@
 """utfpack_pack.py - pack files into one JavaScript-safe string (Python side of utfpack).
 
 Packs files (or whole folders) into a compressed string that the utfpack
-decoders unpack in the browser: as an ES module, as a plain string, as a
-classic script, or as a self-contained HTML fragment.  Only the encoder lives
-here; decoding runs in the browser (or in Node with the utfpack package).
-The output is character-for-character the same format as the Node side
-(`utfpack pack`).
+decoders unpack in the browser.  The output is data only: an ES module that
+exports the string, the plain string, a classic script, or an HTML fragment.
+The page loads a utfpack decoder itself (from any host) and combines it with
+the data; with --embed-decoder the decoder of the chosen format goes into the
+output.  Only the encoder lives here; decoding runs in the browser (or in Node
+with the utfpack package).  The output is character-for-character the same
+format as the Node side (`utfpack pack`).
+
+The first character of a string is a marker for the codec and the format:
+deflate A base91, B base64, C dense; lzma D base91, E base64, F dense.
 
 Requirements: Python 3.8 or newer and the standard library only.  The lzma
 module is optional; without it only the deflate codec is offered.
@@ -14,36 +19,28 @@ module is optional; without it only the deflate codec is offered.
 Usage:
     python3 utfpack_pack.py pack <paths...> [-o out] [--base dir]
         [--codec auto|deflate|lzma] [--format auto|base91|base64|dense]
-        [--served none|gzip|brotli] [--utf8]
-        [--emit module|string|script|html] [--string]
-        [--name ident] [--global ident] [--sync] [--no-decoder]
-        [--cdn jsdelivr|unpkg|url] [--csp]
+        [--ascii] [--emit module|string|script|html] [--string]
+        [--name ident] [--global ident] [--sync] [--embed-decoder] [--csp]
     python3 utfpack_pack.py pack --scene name=path --scene name=path ...
-        [-o out] [--emit script|html] [--global ident] [--sync] [--no-decoder]
-        [--cdn jsdelivr|unpkg|url] [--csp]
-        [--codec ...] [--format ...] [--served ...] [--utf8]
+        [-o out] [--emit script|html] [--global ident] [--sync]
+        [--embed-decoder] [--csp] [--codec ...] [--format ...] [--ascii]
     python3 utfpack_pack.py decoder --entry <entry> [--emit script|html]
         [--global ident] [-o out]
 
 Library use:
     import utfpack_pack
-    result = utfpack_pack.pack({'a.txt': 'text', 'b.bin': b'\\x00\\x01'},
-                               emit='html')
-    html = utfpack_pack.emit(result, 'html')  # decoder + data
-    data_only = utfpack_pack.emit(result, 'html', decoder=False)
+    result = utfpack_pack.pack({'a.txt': 'text', 'b.bin': b'\\x00\\x01'})
+    module = utfpack_pack.emit(result, 'module')  # export default "<string>";
+    html = utfpack_pack.emit(result, 'html')      # <script>globalThis.utfpackData=...
     scenes = utfpack_pack.pack_scenes({'one': {...}, 'two': {...}})
     page = utfpack_pack.emit_scenes(scenes, 'html')
-    cdn_page = utfpack_pack.emit(result, 'html', cdn='jsdelivr')  # <script src integrity>
-    hashes = utfpack_pack.csp_hashes(html)  # "'sha256-...'" per inline script
+    inline = utfpack_pack.pack(files, emit='html', embed_decoder=True)
+    inline_page = utfpack_pack.emit(inline, 'html', embed_decoder=True)
+    hashes = utfpack_pack.csp_hashes(inline_page)  # "'sha256-...'" per inline script
 
 Differences from the Node side:
   * deflate comes from zlib (level 9) instead of zopfli, so deflate output is
     a little larger.
-  * brotli is not in the standard library.  With --served brotli the string
-    sizes used to choose among candidates are approximated by gzip sizes; the
-    decoder sizes still use the brotli figures.
-  * --cdn works for html output only (the classic decoder, with its sha384
-    computed here); module output has no .mjs to point at, so it is an error.
   * the "as-is" size on stderr is the unminified size (reported as
     "(not minified)").
 
@@ -56,7 +53,6 @@ import json
 import os
 import re
 import sys
-import urllib.parse
 
 try:
     import zlib
@@ -72,9 +68,6 @@ __all__ = [
     'DECODER_BYTES',
     'GLOBAL_DECODER_BYTES',
     'VERSION',
-    'cdn_base',
-    'cdn_tag',
-    'cdn_url',
     'csp_hashes',
     'decoder_script',
     'decoder_sri',
@@ -84,27 +77,30 @@ __all__ = [
     'pack_scenes',
 ]
 
-# Decoder sizes in bytes (minified, gzip -9, brotli 11) per entry; the same
-# values as DECODER_BYTES and GLOBAL_DECODER_BYTES in src/pack.ts.
+# Minified decoder sizes in bytes per entry; the same values as DECODER_BYTES
+# (ES modules) and GLOBAL_DECODER_BYTES (classic scripts) in src/pack.ts.
+# 'utfpack' decodes all six formats, the other entries one each.
 DECODER_BYTES = {
-    'utfpack': {'min': 1097, 'gzip': 676, 'brotli': 616},
-    'utfpack/base64': {'min': 793, 'gzip': 501, 'brotli': 439},
-    'utfpack/dense': {'min': 2934, 'gzip': 1494, 'brotli': 1368},
-    'utfpack/lzma': {'min': 3572, 'gzip': 1855, 'brotli': 1725},
-    'utfpack/lzma-base64': {'min': 3268, 'gzip': 1702, 'brotli': 1573},
-    'utfpack/lzma-dense': {'min': 5407, 'gzip': 2649, 'brotli': 2444},
+    'utfpack': 6436,
+    'utfpack/base91': 1447,
+    'utfpack/base64': 1143,
+    'utfpack/dense': 3238,
+    'utfpack/lzma': 3894,
+    'utfpack/lzma-base64': 3590,
+    'utfpack/lzma-dense': 5713,
 }
 
 GLOBAL_DECODER_BYTES = {
-    'utfpack': {'min': 1128, 'gzip': 685, 'brotli': 623},
-    'utfpack/base64': {'min': 824, 'gzip': 513, 'brotli': 449},
-    'utfpack/dense': {'min': 2980, 'gzip': 1508, 'brotli': 1381},
-    'utfpack/lzma': {'min': 3650, 'gzip': 1877, 'brotli': 1750},
-    'utfpack/lzma-base64': {'min': 3346, 'gzip': 1725, 'brotli': 1597},
-    'utfpack/lzma-dense': {'min': 5490, 'gzip': 2669, 'brotli': 2479},
+    'utfpack': 6650,
+    'utfpack/base91': 1493,
+    'utfpack/base64': 1189,
+    'utfpack/dense': 3284,
+    'utfpack/lzma': 3954,
+    'utfpack/lzma-base64': 3650,
+    'utfpack/lzma-dense': 5773,
 }
 
-# The package version (package.json), used by the jsdelivr and unpkg shorthands.
+# The package version (package.json).
 VERSION = __VERSION__
 
 # Global-version decoders (the files in dist/global), keyed by entry name.
@@ -114,7 +110,8 @@ _GLOBAL_PREFIX = 'var utfpack='
 _ENTRIES = tuple(DECODER_BYTES)
 _CODECS = ('deflate', 'lzma')
 _FORMATS = ('base91', 'base64', 'dense')
-_SERVED = ('none', 'gzip', 'brotli')
+# The first character of a string: _MARKERS[codec index * 3 + format index].
+_MARKERS = 'ABCDEF'
 _EMIT_MODES = ('module', 'string', 'script', 'html')
 
 
@@ -142,6 +139,26 @@ _RESERVED_NAMES = (
     'origin', 'closed', 'length', 'status', 'frameElement', 'customElements',
     'localStorage', 'sessionStorage', 'indexedDB', 'crypto', 'performance',
     'caches',
+    # built-in objects and functions of JavaScript and of the browser, which an
+    # assignment would replace for the whole page (including the decoder)
+    'Object', 'Function', 'Array', 'Number', 'String', 'Boolean', 'Symbol',
+    'BigInt', 'Math', 'JSON', 'Reflect', 'Proxy', 'Promise', 'Date', 'RegExp',
+    'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+    'EvalError', 'URIError', 'AggregateError', 'Map', 'Set', 'WeakMap',
+    'WeakSet', 'WeakRef', 'FinalizationRegistry', 'ArrayBuffer',
+    'SharedArrayBuffer', 'DataView', 'Atomics', 'Int8Array', 'Uint8Array',
+    'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+    'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array',
+    'BigInt64Array', 'BigUint64Array', 'Intl', 'Iterator', 'isFinite', 'isNaN',
+    'parseFloat', 'parseInt', 'encodeURI', 'encodeURIComponent', 'decodeURI',
+    'decodeURIComponent', 'escape', 'unescape', 'console', 'fetch', 'Response',
+    'Request', 'Headers', 'URL', 'URLSearchParams', 'TextDecoder', 'TextEncoder',
+    'DecompressionStream', 'CompressionStream', 'ReadableStream',
+    'WritableStream', 'TransformStream', 'Blob', 'File', 'FileReader', 'atob',
+    'btoa', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+    'queueMicrotask', 'structuredClone', 'requestAnimationFrame', 'alert',
+    'confirm', 'prompt', 'open', 'close', 'print', 'postMessage', 'event',
+    'external', 'module', 'require', 'exports', 'define',
     # global values and special names
     'undefined', 'NaN', 'Infinity', 'eval', 'arguments', '__proto__',
     'constructor', 'prototype', 'hasOwnProperty', 'toString', 'valueOf',
@@ -209,7 +226,6 @@ def encode_base91(data):
 
 
 def encode_base64(data):
-    import base64
     return base64.b64encode(bytes(data)).decode('ascii')
 
 
@@ -219,17 +235,28 @@ def encode_base64(data):
 # wide) in blocks of L = 1024 bytes of output; the same profile as `dense` in
 # src/profiles.ts.
 
-_DENSE_COUNTS = (91, 1888, 61403)
+# The 2-byte and 3-byte classes leave out the format characters (general
+# category Cf) as fixed ranges: U+00AD, U+0600-0605, U+061C, U+06DD, U+070F;
+# U+0890, U+0891, U+08E2, U+180E, U+200B-200F, U+202A-202E, U+2060-2064,
+# U+2066-206F, U+FFF9-FFFB.
+_DENSE_COUNTS = (91, 1878, 61371)
 _DENSE_WIDTHS = (1, 2, 3)
 _DENSE_RANGES = (
     (0x20, 2, 0x23, 25, 0x3D, 31, 0x5D, 3, 0x61, 30),
-    (0xA0, 1888),
+    (0xA0, 13, 0xAE, 1362, 0x606, 22, 0x61D, 192, 0x6DE, 49, 0x710, 240),
     (
-        0x800, 0x1828,
-        0x202A, 0xB7D6,
-        0xE000, 0x1DD0,
-        0xFDF0, 0x10F,
-        0xFF00, 0xFE,
+        0x800, 144,
+        0x892, 80,
+        0x8E3, 3883,
+        0x180F, 2044,
+        0x2010, 24,
+        0x202F, 49,
+        0x2065, 1,
+        0x2070, 46992,
+        0xE000, 7632,
+        0xFDF0, 271,
+        0xFF00, 249,
+        0xFFFC, 2,
     ),
 )
 _DENSE_L = 1024
@@ -340,12 +367,14 @@ def encode_dense(data):
     return _dense_engine.encode(bytes(data))
 
 
-def _encode_format(data, fmt):
+def _encode_format(data, codec, fmt):
+    # the marker of the codec and format, then the encoded bytes
+    marker = _MARKERS[_CODECS.index(codec) * 3 + _FORMATS.index(fmt)]
     if fmt == 'base91':
-        return encode_base91(data)
+        return marker + encode_base91(data)
     if fmt == 'base64':
-        return encode_base64(data)
-    return encode_dense(data)
+        return marker + encode_base64(data)
+    return marker + encode_dense(data)
 
 
 # -------------------------------------------------------------- container
@@ -382,6 +411,8 @@ def _prepare_entries(files):
         else:
             raise _error('file data must be a str or bytes')
         entries.append((name, data))
+    # UTF-16 code unit order of the names, the same order as the Node packer.
+    entries.sort(key=lambda item: _utf16_key(item[0]))
     return entries
 
 
@@ -443,117 +474,104 @@ def _compress(data, codec):
 
 
 def _entry_of(codec, fmt):
+    # the package entry of the decoder for one codec and format
     if codec == 'deflate':
-        return 'utfpack' if fmt == 'base91' else 'utfpack/' + fmt
+        return 'utfpack/' + fmt
     return 'utfpack/lzma' if fmt == 'base91' else 'utfpack/lzma-' + fmt
 
 
-def _gzip_size(raw):
-    _need_zlib()
-    c = zlib.compressobj(9, zlib.DEFLATED, 31)
-    return len(c.compress(raw) + c.flush())
-
-
-def _string_cost(s, served):
-    raw = s.encode('utf-8')
-    if served == 'none':
-        return len(raw)
-    # brotli is not in the standard library: gzip stands in for it.
-    return _gzip_size(raw)
-
-
-def _estimate(s, entry, served, table=None, decoder_on_page=True):
-    cost = _string_cost(s, served)
-    if not decoder_on_page:
-        return cost
-    decoder = (DECODER_BYTES if table is None else table)[entry]
-    return cost + decoder['min' if served == 'none' else served]
-
-
-def _decoder_bytes_of(entry, served, on_page=True):
-    if not on_page:
-        return 0
-    decoder = GLOBAL_DECODER_BYTES.get(entry)
-    if decoder is None:
+def _decoder_size(table, entry):
+    if entry not in table:
         raise _error('no decoder size for %s' % entry)
-    return decoder['min' if served == 'none' else served]
+    return table[entry]
 
 
-def _validate_options(codec, fmt, served, emit_mode='module'):
+def _validate_options(codec, fmt, emit_mode='module'):
     if codec not in ('auto',) + _CODECS:
         raise _error('unknown codec: %s' % (codec,))
     if fmt not in ('auto',) + _FORMATS:
         raise _error('unknown format: %s' % (fmt,))
-    if served not in _SERVED:
-        raise _error('unknown served: %s' % (served,))
     if emit_mode not in _EMIT_MODES:
         raise _error('unknown emit mode: %s' % (emit_mode,))
 
 
-def _candidates(codec, fmt, utf8):
+def _candidates(codec, fmt, ascii_only):
     if codec == 'auto':
         codecs = ['deflate'] + (['lzma'] if lzma is not None else [])
     else:
         codecs = [codec]
     formats = list(_FORMATS) if fmt == 'auto' else [fmt]
-    allow_dense = True if fmt != 'auto' else bool(utf8)
+    if ascii_only and fmt == 'dense':
+        raise _error('ascii cannot be combined with the dense format')
+    allow_dense = not ascii_only
     return codecs, formats, allow_dense
 
 
-def pack(files, codec='auto', format='auto', served='none', utf8=False,
-         emit='module', cdn=False):
-    """Pack `files` (name -> str or bytes) into one string.
-
-    `emit` says how the result will be rendered: 'script' and 'html' choose
-    among the candidates with GLOBAL_DECODER_BYTES (the decoder that goes into
-    the page), 'module' and 'string' with DECODER_BYTES.  cdn=True says the
-    decoder is loaded from a CDN, so the page does not carry it: the decoder
-    counts as 0 bytes and only the data string sizes are compared.
-
-    Returns {'string', 'codec', 'format', 'entry', 'module'}.
-    """
-    _validate_options(codec, format, served, emit)
-    table = GLOBAL_DECODER_BYTES if emit in ('script', 'html') else None
-    container = pack_container(_prepare_entries(files))
-    codecs, formats, allow_dense = _candidates(codec, format, utf8)
-
+def _select(containers, codec, fmt, ascii_only, table, embed_decoder):
+    # Encode every container with each allowed codec and format and keep the
+    # smallest candidate: the sum of the strings in UTF-8 bytes, plus the
+    # decoder of the entry with embed_decoder.  The first candidate wins a tie.
+    codecs, formats, allow_dense = _candidates(codec, fmt, ascii_only)
     best = None
     for c in codecs:
-        data = _compress(container, c)
+        # compress once per container and codec (not once per format)
+        data = [_compress(container, c) for container in containers]
         for f in formats:
             if f == 'dense' and not allow_dense:
                 continue
             entry = _entry_of(c, f)
-            string = _encode_format(data, f)
-            size = _estimate(string, entry, served, table, not cdn)
+            strings = [_encode_format(d, c, f) for d in data]
+            size = _decoder_size(table, entry) if embed_decoder else 0
+            for s in strings:
+                size += len(s.encode('utf-8'))
             if best is None or size < best['size']:
                 best = {'codec': c, 'format': f, 'entry': entry,
-                        'string': string, 'size': size}
+                        'strings': strings, 'size': size}
     if best is None:
         raise _error('no candidate format')
+    return best
 
-    module = 'import{unpack}from"%s";export default unpack(%s);\n' % (
-        best['entry'], _json_string(best['string']))
+
+def pack(files, codec='auto', format='auto', ascii=False, emit='module',
+         embed_decoder=False):
+    """Pack `files` (name -> str or bytes) into one string.
+
+    ascii=True leaves the dense format out, so the string is printable ASCII.
+    By default the output is data only, the page loads a decoder itself, and
+    the smallest string (in UTF-8 bytes) is chosen.  embed_decoder=True says
+    the decoder of the chosen format goes into the output or the bundle:
+    `emit` 'script' and 'html' then add GLOBAL_DECODER_BYTES to each
+    candidate, 'module' and 'string' DECODER_BYTES.
+
+    Returns {'string', 'codec', 'format', 'entry', 'module'}; 'entry' is the
+    package entry of the decoder for this codec and format alone.
+    """
+    _validate_options(codec, format, emit)
+    table = GLOBAL_DECODER_BYTES if emit in ('script', 'html') \
+        else DECODER_BYTES
+    container = pack_container(_prepare_entries(files))
+    best = _select([container], codec, format, ascii, table, embed_decoder)
+    string = best['strings'][0]
     return {
-        'string': best['string'],
+        'string': string,
         'codec': best['codec'],
         'format': best['format'],
         'entry': best['entry'],
-        'module': module,
+        'module': _module_text(string,
+                               best['entry'] if embed_decoder else None),
     }
 
 
-def pack_scenes(scenes, codec='auto', format='auto', served='none',
-                utf8=False, emit='script', cdn=False):
+def pack_scenes(scenes, codec='auto', format='auto', ascii=False,
+                emit='script', embed_decoder=False):
     """Pack several scenes (name -> files) with one shared codec and format.
 
     Returns {'codec', 'format', 'entry', 'strings'} where strings maps each
     scene name to its string.  Scenes are always rendered as script or html, so
-    the candidates are chosen with GLOBAL_DECODER_BYTES (`emit` is accepted for
-    symmetry with pack()).  cdn=True counts the decoder as 0 bytes (it is
-    loaded from a CDN).
+    with embed_decoder=True the candidates count GLOBAL_DECODER_BYTES (`emit`
+    is accepted for symmetry with pack()).
     """
-    _validate_options(codec, format, served, emit)
+    _validate_options(codec, format, emit)
     names = list(scenes)
     if not names:
         raise _error('no scenes')
@@ -561,25 +579,8 @@ def pack_scenes(scenes, codec='auto', format='auto', served='none',
         if not scenes[n]:
             raise _error('empty scene: %s' % (n,))
     containers = [pack_container(_prepare_entries(scenes[n])) for n in names]
-    codecs, formats, allow_dense = _candidates(codec, format, utf8)
-
-    best = None
-    for c in codecs:
-        # compress once per scene and codec (not once per format)
-        data = [_compress(container, c) for container in containers]
-        for f in formats:
-            if f == 'dense' and not allow_dense:
-                continue
-            entry = _entry_of(c, f)
-            strings = [_encode_format(d, f) for d in data]
-            size = _decoder_bytes_of(entry, served, not cdn)
-            for s in strings:
-                size += _string_cost(s, served)
-            if best is None or size < best['size']:
-                best = {'codec': c, 'format': f, 'entry': entry,
-                        'strings': strings, 'size': size}
-    if best is None:
-        raise _error('no candidate format')
+    best = _select(containers, codec, format, ascii, GLOBAL_DECODER_BYTES,
+                   embed_decoder)
     return {
         'codec': best['codec'],
         'format': best['format'],
@@ -611,71 +612,11 @@ def decoder_script(entry, global_name='utfpack'):
     return 'var %s=%s' % (global_name, text[len(_GLOBAL_PREFIX):])
 
 
-# ---------------------------------------------------------------- CDN
-
-# A base URL the caller writes: http(s), no trailing slash, and only characters
-# that go as they are into an HTML attribute, a JS string and an import map
-# (same rule as cdnBase in src/pack.ts).
-_CDN_URL = re.compile(
-    r'^https?://[A-Za-z0-9._~%!$()*+,;=:@\[\]-][A-Za-z0-9._~%!$()*+,;=:@\[\]/-]*\Z')
-
-
-def cdn_base(base, version=None):
-    """Resolve a CDN base: 'jsdelivr' and 'unpkg' become the version-pinned
-    package root; anything else must be an http(s) URL without a trailing slash."""
-    version = VERSION if version is None else version
-    if base == 'jsdelivr':
-        return 'https://cdn.jsdelivr.net/npm/utfpack@%s' % version
-    if base == 'unpkg':
-        return 'https://unpkg.com/utfpack@%s' % version
-    message = ('cdn base must be jsdelivr, unpkg or an http(s) URL '
-               'without a trailing slash: %s' % (base,))
-    if not isinstance(base, str) or not _CDN_URL.match(base) \
-            or base.endswith('/'):
-        raise _error(message)
-    # Rebuild the value as a URL: a host, no credentials, no query or fragment
-    # (rejects https://user:pass@host, https://: and https://@host).
-    try:
-        parts = urllib.parse.urlsplit(base)
-        parts.port  # raises ValueError for a bad port
-    except ValueError:
-        raise _error(message) from None
-    authority = base.split('/')[2]
-    if parts.scheme not in ('http', 'https') or not parts.hostname \
-            or '@' in authority or parts.query or parts.fragment \
-            or '?' in base or '#' in base:
-        raise _error(message)
-    # The integrity values belong to this version: a version in the URL must be it.
-    pinned = re.search(r'(?:^|/)utfpack@([^/]*)', parts.path)
-    if pinned and pinned.group(1) != version:
-        raise _error('pin the exact version %s in the CDN URL (the integrity '
-                     'values belong to utfpack@%s): %s' % (version, version, base))
-    return base
-
-
-def _cdn_file(entry):
-    if entry not in _DECODERS:
-        raise _error('unknown entry: %s' % (entry,))
-    return 'utfpack' if entry == 'utfpack' else entry[len('utfpack/'):]
-
-
-def cdn_url(base, entry):
-    """`<base>/dist/cdn/<name>.js` for an entry (the classic decoder)."""
-    return '%s/dist/cdn/%s.js' % (cdn_base(base), _cdn_file(entry))
-
-
 def decoder_sri(entry):
-    """`sha384-<base64>` of the embedded decoder (UTF-8); equals the value in
-    dist/cdn/sri.json for `<name>.js`."""
-    _cdn_file(entry)
+    """`sha384-<base64>` of the classic decoder of an entry (UTF-8); equals the
+    value in dist/cdn/sri.json for `<name>.js`, whatever host serves the file."""
     digest = hashlib.sha384(decoder_script(entry).encode('utf-8')).digest()
     return 'sha384-' + base64.b64encode(digest).decode('ascii')
-
-
-def cdn_tag(entry, base):
-    """`<script src integrity crossorigin>` that loads the classic decoder."""
-    return ('<script src="%s" integrity="%s" crossorigin="anonymous">'
-            '</script>\n' % (cdn_url(base, entry), decoder_sri(entry)))
 
 
 _INLINE_SCRIPT = re.compile(r'<script>(.*?)</script>', re.S)
@@ -683,25 +624,18 @@ _INLINE_SCRIPT = re.compile(r'<script>(.*?)</script>', re.S)
 
 def csp_hashes(html):
     """The CSP source expressions ("'sha256-...'") of the inline scripts in an
-    html output, in order; scripts with attributes (the CDN tag) are skipped."""
+    html output, in order."""
     return ["'sha256-%s'" % base64.b64encode(
         hashlib.sha256(body.encode('utf-8')).digest()).decode('ascii')
         for body in _INLINE_SCRIPT.findall(html)]
 
 
-def _check_cdn_mode(mode, global_name, decoder):
-    if mode == 'module':
-        raise _error('module output with --cdn is not supported in Python '
-                     '(no .mjs is embedded); use the Node side')
-    if mode != 'html':
-        raise _error('cdn needs emit html, not %s' % mode
-                     + (' (a classic script cannot load another script '
-                        'synchronously)' if mode == 'script' else ''))
-    if not decoder:
-        raise _error('cdn cannot be combined with decoder=False')
-    if global_name not in (None, 'utfpack'):
-        raise _error('cdn cannot be combined with a global name '
-                     '(the CDN file defines utfpack)')
+def _module_text(string, entry=None):
+    # data only, or with `entry` a module that imports that package entry
+    if entry is None:
+        return 'export default %s;\n' % _json_string(string)
+    return 'import{unpack}from%s;export default unpack(%s);\n' % (
+        _json_string(entry), _json_string(string))
 
 
 def _emit_text(string, mode, name, global_name, sync):
@@ -729,19 +663,22 @@ def _decoder_prefix(entry, mode, global_name):
 
 
 def emit(result, mode, name='utfpackData', global_name='utfpack', sync=False,
-         decoder=True, cdn=None):
+         embed_decoder=False):
     """Render a pack() result as 'module', 'string', 'script' or 'html'.
 
-    'script' and 'html' return the global decoder followed by the data script;
-    decoder=False leaves the decoder out.  cdn='jsdelivr'|'unpkg'|<url> (html
-    only) puts a <script src integrity crossorigin> in place of the decoder.
+    The output is data only: 'module' is `export default "<string>";`,
+    'script' and 'html' hold the data script that calls the decoder global,
+    which the page loads before it.  embed_decoder=True puts the decoder of
+    the chosen format into the output: 'script' and 'html' start with the
+    inline classic decoder, 'module' imports the package entry
+    ('utfpack/lzma') for a bundler and exports the unpacked data.
     """
     if mode not in _EMIT_MODES:
         raise _error('unknown emit mode: %s' % (mode,))
-    if cdn is not None:
-        _check_cdn_mode(mode, global_name, decoder)
+    embed = bool(embed_decoder)
     if mode == 'module':
-        return result['module']
+        return _module_text(result['string'],
+                            result['entry'] if embed else None)
     if mode == 'string':
         return result['string']
     name = 'utfpackData' if name is None else name
@@ -749,33 +686,25 @@ def emit(result, mode, name='utfpackData', global_name='utfpack', sync=False,
     global_name, sync = _check_emit_options(
         result['codec'], global_name, sync)
     _check_not_global(name, global_name, 'name')
-    if cdn is not None:
-        prefix = cdn_tag(result['entry'], cdn)
-    else:
-        prefix = _decoder_prefix(result['entry'], mode, global_name) \
-            if decoder else ''
+    prefix = _decoder_prefix(result['entry'], mode, global_name) \
+        if embed else ''
     return prefix + _emit_text(result['string'], mode, name, global_name, sync)
 
 
-def emit_scenes(result, mode, global_name='utfpack', sync=False, decoder=True,
-                cdn=None):
-    """Render a pack_scenes() result: the decoder followed by one script per
-    scene (mode 'script' or 'html'; cdn is html only)."""
+def emit_scenes(result, mode, global_name='utfpack', sync=False,
+                embed_decoder=False):
+    """Render a pack_scenes() result: one data script per scene (mode 'script'
+    or 'html'), after the inline decoder with embed_decoder=True."""
     if mode not in ('script', 'html'):
         raise _error('unknown emit mode: %s' % (mode,))
-    if cdn is not None:
-        _check_cdn_mode(mode, global_name, decoder)
     global_name, sync = _check_emit_options(
         result['codec'], global_name, sync)
     names = list(result['strings'])
     for name in names:
         _check_identifier(name, 'scene name')
         _check_not_global(name, global_name, 'scene name')
-    out = []
-    if cdn is not None:
-        out.append(cdn_tag(result['entry'], cdn))
-    elif decoder:
-        out.append(_decoder_prefix(result['entry'], mode, global_name))
+    out = [_decoder_prefix(result['entry'], mode, global_name)
+           if embed_decoder else '']
     for name in names:
         out.append(_emit_text(result['strings'][name], mode, name,
                               global_name, sync))
@@ -801,6 +730,30 @@ def _skip_symlink(path):
     sys.stderr.write('utfpack: skipping symlink: %s\n' % path)
 
 
+def _file_id(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino)
+
+
+def _make_exclude(output):
+    # The output file, so that a later run does not pack its own output. The
+    # device and inode also catch symlinks and case-insensitive paths.
+    if output is None:
+        return None
+    return (os.path.abspath(output), _file_id(output))
+
+
+def _is_excluded(path, exclude):
+    if exclude is None:
+        return False
+    if os.path.abspath(path) == exclude[0]:
+        return True
+    return exclude[1] is not None and _file_id(path) == exclude[1]
+
+
 def _walk(directory, out, exclude):
     with os.scandir(directory) as it:
         entries = sorted(it, key=lambda e: _utf16_key(e.name))
@@ -811,7 +764,7 @@ def _walk(directory, out, exclude):
         elif entry.is_dir(follow_symlinks=False):
             _walk(path, out, exclude)
         elif entry.is_file(follow_symlinks=False):
-            if exclude is None or os.path.abspath(path) != exclude:
+            if not _is_excluded(path, exclude):
                 out.append(path)
 
 
@@ -833,8 +786,9 @@ def _collect(paths, base_option, exclude=None):
         if os.path.isdir(absolute):
             _walk(absolute, files, exclude)
         elif os.path.isfile(absolute):
-            if exclude is None or absolute != exclude:
-                files.append(absolute)
+            if _is_excluded(absolute, exclude):
+                _fail('the output file is also an input: %s' % given)
+            files.append(absolute)
         else:
             _fail('not a regular file or directory: %s' % given)
         for file in files:
@@ -877,9 +831,9 @@ def _write_output(output, content):
 
 
 def _pack_codec(args, script_output):
-    # --sync needs the lzma entries: for script / html output a missing --codec
-    # becomes lzma, and deflate with --sync is refused before packing.  With
-    # module / string output --sync is not used.
+    # --sync works for lzma strings only: for script / html output a missing
+    # --codec becomes lzma, and deflate with --sync is refused before packing.
+    # With module / string output --sync is not used.
     sync = script_output and args.sync
     codec = args.codec if args.codec is not None \
         else ('lzma' if sync else 'auto')
@@ -888,24 +842,12 @@ def _pack_codec(args, script_output):
     return codec
 
 
-def _check_cdn_args(args, mode):
-    # same rules as the Node CLI; module output is refused in Python
-    if args.cdn is not None:
-        if mode == 'module':
-            _fail('module output with --cdn is not supported in Python '
-                  '(no .mjs is embedded); use --emit html or the Node side')
-        if mode != 'html':
-            _fail('--cdn needs --emit html, not %s' % mode
-                  + (' (a classic script cannot load another script '
-                     'synchronously)' if mode == 'script' else ''))
-        if args.no_decoder:
-            _fail('--cdn cannot be combined with --no-decoder')
-        if args.global_name is not None:
-            _fail('--cdn cannot be combined with --global '
-                  '(the CDN file defines utfpack)')
-        cdn_base(args.cdn)
+def _check_output_args(args, mode):
+    # same rules as the Node CLI
     if args.csp and mode != 'html':
         _fail('--csp needs --emit html, not %s' % mode)
+    if args.ascii and args.format == 'dense':
+        _fail('--ascii cannot be combined with --format dense')
 
 
 def _write_csp(args, content):
@@ -929,9 +871,9 @@ def _command_pack_scenes(args, output):
     codec = _pack_codec(args, True)
     if args.global_name is not None:
         _check_identifier(args.global_name, '--global')
-    _check_cdn_args(args, emit_mode)
+    _check_output_args(args, emit_mode)
 
-    exclude = None if output is None else os.path.abspath(output)
+    exclude = _make_exclude(output)
     record = {}
     for spec in args.scene:
         eq = spec.find('=')
@@ -949,15 +891,14 @@ def _command_pack_scenes(args, output):
         record[name] = dict(files)
 
     result = pack_scenes(record, codec=codec, format=args.format,
-                         served=args.served, utf8=args.utf8, emit=emit_mode,
-                         cdn=args.cdn is not None)
-    with_decoder = not args.no_decoder
+                         ascii=args.ascii, emit=emit_mode,
+                         embed_decoder=args.embed_decoder)
     content = emit_scenes(result, emit_mode, global_name=args.global_name,
-                          sync=args.sync, decoder=with_decoder, cdn=args.cdn)
+                          sync=args.sync, embed_decoder=args.embed_decoder)
     _write_output(output, content)
 
-    decoder_bytes = GLOBAL_DECODER_BYTES[result['entry']]['min'] \
-        if with_decoder and args.cdn is None else 0
+    decoder_bytes = GLOBAL_DECODER_BYTES[result['entry']] \
+        if args.embed_decoder else 0
     scene_bytes = ' '.join(
         '%s=%d' % (name, len(string.encode('utf-8')))
         for name, string in result['strings'].items())
@@ -977,10 +918,8 @@ def _command_pack(args):
         _fail('--string conflicts with --emit ' + args.emit)
     mode = 'string' if args.string else (args.emit or 'module')
     script_output = mode in ('script', 'html')
-    if args.no_decoder and not script_output:
-        _fail('--no-decoder needs --emit script or html')
     codec = _pack_codec(args, script_output)
-    _check_cdn_args(args, mode)
+    _check_output_args(args, mode)
     # --name and --global are used (and checked) for script and html only
     name = args.name if args.name is not None else 'utfpackData'
     global_name = args.global_name if args.global_name is not None \
@@ -990,13 +929,14 @@ def _command_pack(args):
         _check_identifier(global_name, '--global')
         _check_not_global(name, global_name, '--name')
 
-    files = _collect(args.paths, args.base,
-                     None if output is None else os.path.abspath(output))
+    files = _collect(args.paths, args.base, _make_exclude(output))
+    if not files:
+        _fail('no files to pack')
     result = pack(dict(files), codec=codec, format=args.format,
-                  served=args.served, utf8=args.utf8, emit=mode,
-                  cdn=args.cdn is not None)
+                  ascii=args.ascii, emit=mode,
+                  embed_decoder=args.embed_decoder)
     content = emit(result, mode, name=name, global_name=global_name,
-                   sync=args.sync, decoder=not args.no_decoder, cdn=args.cdn)
+                   sync=args.sync, embed_decoder=args.embed_decoder)
     _write_output(output, content)
 
     size = _as_is_size(files)
@@ -1039,13 +979,11 @@ def _build_parser():
         description=('Pack files into one JavaScript-safe string for the '
                      'utfpack decoders (encoder only; decoding runs in the '
                      'browser).'),
-        epilog=('Notes: deflate uses zlib level 9. The brotli figures are not '
-                'computed here (brotli is not in the Python standard '
-                'library): with --served brotli the string sizes used to '
-                'choose a candidate are approximated by gzip sizes. The '
-                '"as-is" size on stderr is not minified.'),
+        epilog=('Notes: deflate uses zlib level 9. The "as-is" size on stderr '
+                'is not minified.'),
         allow_abbrev=False,
     )
+    parser.add_argument('--version', action='version', version=VERSION)
     parser.add_argument('command', choices=('pack', 'decoder'),
                         help='pack: pack files or scenes; decoder: print a '
                              'bundled global-version decoder')
@@ -1060,11 +998,9 @@ def _build_parser():
     parser.add_argument('--format',
                         choices=('auto', 'base91', 'base64', 'dense'),
                         default='auto')
-    parser.add_argument('--served', choices=_SERVED, default='none',
-                        help='how the output is served; brotli is '
-                             'approximated by gzip')
-    parser.add_argument('--utf8', action='store_true',
-                        help='allow dense with --format auto (UTF-8 output)')
+    parser.add_argument('--ascii', action='store_true',
+                        help='leave out the dense format, so the output is '
+                             'printable ASCII')
     parser.add_argument('--emit', choices=_EMIT_MODES,
                         help='module (default), string, script or html; with '
                              '--scene or decoder: script or html')
@@ -1079,12 +1015,11 @@ def _build_parser():
                         help='use unpackSync (script and html output; lzma only)')
     parser.add_argument('--scene', action='append', metavar='NAME=PATH',
                         help='one scene; give it twice or more')
-    parser.add_argument('--no-decoder', action='store_true',
-                        help='script and html output: leave the decoder out')
-    parser.add_argument('--cdn', metavar='BASE',
-                        help='html output: load the decoder from a CDN '
-                             '(jsdelivr, unpkg or an http(s) URL without a '
-                             'trailing slash) with a sha384 integrity')
+    parser.add_argument('--embed-decoder', action='store_true',
+                        help='put the decoder of the chosen format into the '
+                             'output and count its size when choosing (script '
+                             'and html: the inline decoder; module: an import '
+                             'of the package entry for a bundler)')
     parser.add_argument('--csp', action='store_true',
                         help='html output: print the sha256 of each inline '
                              'script to stderr (for CSP script-src)')

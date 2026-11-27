@@ -1,73 +1,91 @@
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { deflateAsync } from '@gfx/zopfli';
 import { encode91 } from './base91.ts';
 import { packContainer } from './container-pack.ts';
 import { encodeBytes } from './engine.ts';
+import { MARKERS } from './entries.ts';
 import { dense } from './profiles.ts';
 
 export type Codec = 'auto' | 'deflate' | 'lzma';
 export type Format = 'auto' | 'base91' | 'base64' | 'dense';
-export type Served = 'none' | 'gzip' | 'brotli';
 export type RealCodec = Exclude<Codec, 'auto'>;
 export type RealFormat = Exclude<Format, 'auto'>;
+
+const REAL_CODECS: readonly RealCodec[] = ['deflate', 'lzma'];
+const REAL_FORMATS: readonly RealFormat[] = ['base91', 'base64', 'dense'];
+const CODECS: readonly Codec[] = ['auto', ...REAL_CODECS];
+const FORMATS: readonly Format[] = ['auto', ...REAL_FORMATS];
+const EMIT_MODES: readonly EmitMode[] = ['module', 'string', 'script', 'html'];
 
 export interface PackOptions {
   codec?: Codec;
   format?: Format;
-  served?: Served;
-  utf8?: boolean;
   /**
-   * How the result will be emitted. 'script' and 'html' choose among the
-   * candidates with GLOBAL_DECODER_BYTES (the decoder that goes into the
+   * Leave the dense format out of auto selection, so the string is printable
+   * ASCII. Use it when the file may be read in another encoding than UTF-8
+   * or the bundler escapes non-ASCII characters.
+   */
+  ascii?: boolean;
+  /**
+   * How the result will be emitted. With `embedDecoder`, 'script' and 'html'
+   * count the decoder with GLOBAL_DECODER_BYTES (the decoder that goes into the
    * page); 'module' (default) and 'string' use DECODER_BYTES.
    */
   emit?: EmitMode;
   /**
-   * The decoder is loaded from a CDN (emit 'html' or 'module' with `cdn`), so
-   * the page does not carry it: auto selection counts the decoder as 0 bytes and
-   * compares only the size of the data strings.
+   * The decoder of the chosen format goes into the output or the bundle
+   * (module: imported from the package entry; script and html: inline), so auto
+   * selection adds its size to each candidate. By default the output is data
+   * only, the page loads a decoder itself, and auto selection compares only
+   * the size of the strings.
    */
-  cdn?: boolean;
+  embedDecoder?: boolean;
 }
 
 export interface PackResult {
+  /** the marker character, then the encoded bytes */
   string: string;
   codec: RealCodec;
   format: RealFormat;
+  /** the package entry of the decoder for this codec and format alone */
   entry: string;
+  /** `emit(result, 'module')`: data only, or with `embedDecoder` the module that imports `entry` */
   module: string;
 }
 
-export const DECODER_BYTES: Record<
-  string,
-  { min: number; gzip: number; brotli: number }
-> = {
-  utfpack: { min: 1097, gzip: 676, brotli: 616 },
-  'utfpack/base64': { min: 793, gzip: 501, brotli: 439 },
-  'utfpack/dense': { min: 2934, gzip: 1494, brotli: 1368 },
-  'utfpack/lzma': { min: 3572, gzip: 1855, brotli: 1725 },
-  'utfpack/lzma-base64': { min: 3268, gzip: 1702, brotli: 1573 },
-  'utfpack/lzma-dense': { min: 5407, gzip: 2649, brotli: 2444 },
+/** Minified bytes of each decoder, by package entry. */
+type DecoderSizes = Record<string, number>;
+
+/** The decoders as ES modules: `import{unpack}from"<entry>"` bundled and minified. */
+export const DECODER_BYTES: DecoderSizes = {
+  utfpack: 6436,
+  'utfpack/base91': 1447,
+  'utfpack/base64': 1143,
+  'utfpack/dense': 3238,
+  'utfpack/lzma': 3894,
+  'utfpack/lzma-base64': 3590,
+  'utfpack/lzma-dense': 5713,
 };
 
-export const GLOBAL_DECODER_BYTES: Record<
-  string,
-  { min: number; gzip: number; brotli: number }
-> = {
-  utfpack: { min: 1128, gzip: 685, brotli: 623 },
-  'utfpack/base64': { min: 824, gzip: 513, brotli: 449 },
-  'utfpack/dense': { min: 2980, gzip: 1508, brotli: 1381 },
-  'utfpack/lzma': { min: 3650, gzip: 1877, brotli: 1750 },
-  'utfpack/lzma-base64': { min: 3346, gzip: 1725, brotli: 1597 },
-  'utfpack/lzma-dense': { min: 5490, gzip: 2669, brotli: 2479 },
+/** The decoders as classic scripts (dist/global, dist/cdn/*.js). */
+export const GLOBAL_DECODER_BYTES: DecoderSizes = {
+  utfpack: 6650,
+  'utfpack/base91': 1493,
+  'utfpack/base64': 1189,
+  'utfpack/dense': 3284,
+  'utfpack/lzma': 3954,
+  'utfpack/lzma-base64': 3650,
+  'utfpack/lzma-dense': 5773,
 };
+
+/** The package entries: `utfpack` decodes all six formats, the others one each. */
+export const ENTRIES: readonly string[] = Object.keys(DECODER_BYTES);
 
 const GLOBAL_FILES: Record<string, string> = {
   utfpack: 'utfpack.js',
+  'utfpack/base91': 'base91.js',
   'utfpack/base64': 'base64.js',
   'utfpack/dense': 'dense.js',
   'utfpack/lzma': 'lzma.js',
@@ -82,7 +100,8 @@ const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 /**
  * Names that are valid JS identifiers but not usable as `--name`, a scene name
  * or `--global`: reserved words, strict-mode reserved words, window properties
- * that a plain assignment would overwrite or trigger, and a few special names.
+ * that a plain assignment would overwrite or trigger, built-in objects and
+ * functions, and a few special names.
  */
 export const RESERVED_NAMES: readonly string[] = [
   // ECMAScript reserved words
@@ -100,12 +119,50 @@ export const RESERVED_NAMES: readonly string[] = [
   'closed', 'length', 'status', 'frameElement', 'customElements',
   'localStorage', 'sessionStorage', 'indexedDB', 'crypto', 'performance',
   'caches',
+  // built-in objects and functions of JavaScript and of the browser, which an
+  // assignment would replace for the whole page (including the decoder)
+  'Object', 'Function', 'Array', 'Number', 'String', 'Boolean', 'Symbol',
+  'BigInt', 'Math', 'JSON', 'Reflect', 'Proxy', 'Promise', 'Date', 'RegExp',
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError',
+  'EvalError', 'URIError', 'AggregateError', 'Map', 'Set', 'WeakMap',
+  'WeakSet', 'WeakRef', 'FinalizationRegistry', 'ArrayBuffer',
+  'SharedArrayBuffer', 'DataView', 'Atomics', 'Int8Array', 'Uint8Array',
+  'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+  'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array',
+  'BigInt64Array', 'BigUint64Array', 'Intl', 'Iterator', 'isFinite', 'isNaN',
+  'parseFloat', 'parseInt', 'encodeURI', 'encodeURIComponent', 'decodeURI',
+  'decodeURIComponent', 'escape', 'unescape', 'console', 'fetch', 'Response',
+  'Request', 'Headers', 'URL', 'URLSearchParams', 'TextDecoder', 'TextEncoder',
+  'DecompressionStream', 'CompressionStream', 'ReadableStream',
+  'WritableStream', 'TransformStream', 'Blob', 'File', 'FileReader', 'atob',
+  'btoa', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+  'queueMicrotask', 'structuredClone', 'requestAnimationFrame', 'alert',
+  'confirm', 'prompt', 'open', 'close', 'print', 'postMessage', 'event',
+  'external', 'module', 'require', 'exports', 'define',
   // global values and special names
   'undefined', 'NaN', 'Infinity', 'eval', 'arguments', '__proto__',
   'constructor', 'prototype', 'hasOwnProperty', 'toString', 'valueOf',
 ];
 
 const RESERVED = new Set(RESERVED_NAMES);
+
+/** Throws unless `value` is one of `allowed`. */
+function checkOneOf(
+  value: unknown,
+  allowed: readonly unknown[],
+  label: string,
+): void {
+  if (!allowed.includes(value)) {
+    throw new TypeError(`utfpack: unknown ${label}: ${String(value)}`);
+  }
+}
+
+/** Throws unless `value` is undefined or a boolean. */
+function checkBoolean(value: unknown, label: string): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new TypeError(`utfpack: ${label} must be a boolean`);
+  }
+}
 
 /** Throws unless `value` is an ASCII JS identifier that is not in RESERVED_NAMES. */
 export function checkIdentifier(value: string, label: string): void {
@@ -131,25 +188,23 @@ export function checkNotGlobal(
 }
 
 export function globalFileOf(entry: string): string {
-  const file = GLOBAL_FILES[entry];
-  if (file === undefined) {
+  if (!Object.hasOwn(GLOBAL_FILES, entry)) {
     throw new TypeError(`utfpack: unknown entry: ${entry}`);
   }
-  return file;
+  return GLOBAL_FILES[entry]!;
 }
 
-async function readGlobalFile(file: string): Promise<string> {
-  // dist/ から動かすと ./global、src/ から直接動かす（テスト・scripts）と ../dist/global
-  for (const place of [`./global/${file}`, `../dist/global/${file}`]) {
+/** Reads a file that `npm run build` writes under dist/; undefined when it is not there. */
+function readDistFile(file: string): string | undefined {
+  // When run from dist/ it is ./<file>; when run directly from src/ (tests, scripts) it is ../dist/<file>
+  for (const place of [`./${file}`, `../dist/${file}`]) {
     try {
-      return await readFile(new URL(place, import.meta.url), 'utf8');
+      return readFileSync(new URL(place, import.meta.url), 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
-  throw new TypeError(
-    `utfpack: global decoder not found: ${file} (npm run build writes dist/global)`,
-  );
+  return undefined;
 }
 
 export async function decoderScript(
@@ -158,7 +213,12 @@ export async function decoderScript(
 ): Promise<string> {
   const file = globalFileOf(entry);
   if (opts.global !== undefined) checkIdentifier(opts.global, 'global');
-  const text = await readGlobalFile(file);
+  const text = readDistFile(`global/${file}`);
+  if (text === undefined) {
+    throw new TypeError(
+      `utfpack: global decoder not found: ${file} (npm run build writes dist/global)`,
+    );
+  }
   if (!text.startsWith(GLOBAL_PREFIX)) {
     throw new TypeError(`utfpack: ${file} does not start with ${GLOBAL_PREFIX}`);
   }
@@ -166,107 +226,34 @@ export async function decoderScript(
   return `var ${opts.global}=${text.slice(GLOBAL_PREFIX.length)}`;
 }
 
-export type CdnKind = 'js' | 'mjs';
+/** The two files of a decoder in dist/cdn: a classic script (`js`) and an ES module (`mjs`). */
+export type SriKind = 'js' | 'mjs';
 
-// 自分で指定する CDN の基底 URL: http(s) で、末尾に / が無く、HTML の属性・JS の文字列・
-// import map の JSON にそのまま入れられる文字だけ（引用符・< > \ & ? # ・空白・非 ASCII は拒否）
-const CDN_URL =
-  /^https?:\/\/[A-Za-z0-9._~%!$()*+,;=:@[\]-][A-Za-z0-9._~%!$()*+,;=:@[\]/-]*$/;
-
-let packageVersion: string | undefined;
-
-function readPackageVersion(): string {
-  if (packageVersion === undefined) {
-    // dist/pack.js からも src/pack.ts からも ../package.json
-    const text = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
-    const version = (JSON.parse(text) as { version?: unknown }).version;
-    if (typeof version !== 'string' || version === '') {
-      throw new TypeError('utfpack: package.json has no version');
-    }
-    packageVersion = version;
-  }
-  return packageVersion;
-}
-
-/**
- * Resolves a CDN base: `jsdelivr` and `unpkg` become the version-pinned package
- * root on that CDN; any other value must be an http(s) URL without a trailing
- * slash. Throws a TypeError otherwise. Passing an already resolved URL returns it.
- */
-export function cdnBase(base: string, version: string = readPackageVersion()): string {
-  if (typeof base !== 'string') {
-    throw new TypeError(`utfpack: cdn base must be a string`);
-  }
-  if (base === 'jsdelivr') return `https://cdn.jsdelivr.net/npm/utfpack@${version}`;
-  if (base === 'unpkg') return `https://unpkg.com/utfpack@${version}`;
-  const invalid = (): never => {
-    throw new TypeError(
-      `utfpack: cdn base must be jsdelivr, unpkg or an http(s) URL without a trailing slash: ${base}`,
-    );
-  };
-  if (!CDN_URL.test(base) || base.endsWith('/')) invalid();
-  // 文字集合を通った値を URL として組み直し、ホストがあり、資格情報・query・fragment が
-  // 無いことを確かめる（`https://user:pass@host`・`https://:`・`https://@host` を拒否する）
-  let url: URL;
-  try {
-    url = new URL(base);
-  } catch {
-    return invalid();
-  }
-  const authority = /^https?:\/\/([^/]*)/.exec(base)![1]!;
-  if (
-    (url.protocol !== 'http:' && url.protocol !== 'https:') ||
-    url.hostname === '' ||
-    url.username !== '' ||
-    url.password !== '' ||
-    authority.includes('@') ||
-    url.search !== '' ||
-    url.hash !== ''
-  ) {
-    invalid();
-  }
-  // integrity（dist/cdn/sri.json）はインストール済みの版のもの。版の入った URL は
-  // その版そのものでなければ、CDN が別のバイト列を返してページが壊れる
-  const pinned = /(?:^|\/)utfpack@([^/]*)/.exec(url.pathname);
-  if (pinned !== null && pinned[1] !== version) {
-    throw new TypeError(
-      `utfpack: pin the exact version ${version} in the CDN URL (the integrity values belong to utfpack@${version}): ${base}`,
-    );
-  }
-  return base;
-}
-
-function cdnName(entry: string, kind: CdnKind): string {
-  if (kind !== 'js' && kind !== 'mjs') {
-    throw new TypeError(`utfpack: unknown cdn file kind: ${String(kind)}`);
-  }
+/** The file name of an entry in dist/cdn: `utfpack/lzma`, `mjs` gives `lzma.mjs`. */
+export function decoderFile(entry: string, kind: SriKind): string {
+  checkOneOf(kind, ['js', 'mjs'], 'file kind');
   return `${globalFileOf(entry).slice(0, -3)}.${kind}`;
-}
-
-/** `<base>/dist/cdn/<name>.js` (classic) or `.mjs` (ESM) for an entry. */
-export function cdnUrl(base: string, entry: string, kind: CdnKind): string {
-  return `${cdnBase(base)}/dist/cdn/${cdnName(entry, kind)}`;
 }
 
 let sriTable: Record<string, string> | undefined;
 
 function readSriTable(): Record<string, string> {
-  if (sriTable !== undefined) return sriTable;
-  for (const place of ['./cdn/sri.json', '../dist/cdn/sri.json']) {
-    try {
-      const text = readFileSync(new URL(place, import.meta.url), 'utf8');
-      sriTable = JSON.parse(text) as Record<string, string>;
-      return sriTable;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  if (sriTable === undefined) {
+    const text = readDistFile('cdn/sri.json');
+    if (text === undefined) {
+      throw new TypeError('utfpack: dist/cdn/sri.json not found (run npm run build)');
     }
+    sriTable = JSON.parse(text) as Record<string, string>;
   }
-  throw new TypeError('utfpack: dist/cdn/sri.json not found (run npm run build)');
+  return sriTable;
 }
 
-/** The `sha384-<base64>` integrity value of a CDN file (from dist/cdn/sri.json). */
-export function sri(entry: string, kind: CdnKind): string {
-  const name = cdnName(entry, kind);
+/**
+ * The `sha384-<base64>` integrity value of a decoder file in dist/cdn (from
+ * dist/cdn/sri.json). It belongs to the file, whatever host serves it.
+ */
+export function sri(entry: string, kind: SriKind): string {
+  const name = decoderFile(entry, kind);
   const value = readSriTable()[name];
   if (value === undefined) {
     throw new TypeError(`utfpack: no integrity value for ${name}`);
@@ -274,39 +261,13 @@ export function sri(entry: string, kind: CdnKind): string {
   return value;
 }
 
-/** `<script src integrity crossorigin>` that loads the classic decoder of an entry. */
-export function cdnTag(entry: string, base: string): string {
-  return `<script src="${cdnUrl(base, entry, 'js')}" integrity="${sri(entry, 'js')}" crossorigin="anonymous"></script>\n`;
-}
-
-/**
- * An import map script: each entry name (`utfpack/lzma`) maps to its .mjs URL,
- * and `integrity` holds the sha384 of every file.
- */
-export function cdnImportMap(entries: readonly string[], base: string): string {
-  if (entries.length === 0) throw new TypeError('utfpack: no entries for the import map');
-  const imports: Record<string, string> = {};
-  const integrity: Record<string, string> = {};
-  for (const entry of entries) {
-    if (Object.prototype.hasOwnProperty.call(imports, entry)) {
-      throw new TypeError(`utfpack: duplicate entry: ${entry}`);
-    }
-    const url = cdnUrl(base, entry, 'mjs');
-    imports[entry] = url;
-    integrity[url] = sri(entry, 'mjs');
-  }
-  return `<script type="importmap">${JSON.stringify({ imports, integrity })}</script>\n`;
-}
-
 /**
  * The CSP source expressions (`'sha256-…'`) of the inline scripts in an html
- * output, in order: the `<script>` elements and the `<script type="importmap">`
- * element of `cdnImportMap`. Scripts with other attributes (the CDN tag) are
- * not inline. The hash covers the exact text between the tags.
+ * output, in order. The hash covers the exact text between the tags.
  */
 export function cspHashes(html: string): string[] {
   const hashes: string[] = [];
-  for (const match of html.matchAll(/<script(?: type="importmap")?>([\s\S]*?)<\/script>/g)) {
+  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
     const digest = createHash('sha256').update(match[1]!, 'utf8').digest('base64');
     hashes.push(`'sha256-${digest}'`);
   }
@@ -325,64 +286,32 @@ function compressLzma(data: Uint8Array): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-function encodeFormat(data: Uint8Array, format: RealFormat): string {
+/** The marker of a codec and format, then the encoded bytes. */
+function encodeFormat(data: Uint8Array, codec: RealCodec, format: RealFormat): string {
+  const marker =
+    MARKERS[REAL_CODECS.indexOf(codec) * 3 + REAL_FORMATS.indexOf(format)]!;
   switch (format) {
     case 'base91':
-      return encode91(data);
+      return marker + encode91(data);
     case 'base64':
-      return Buffer.from(data).toString('base64');
+      return marker + Buffer.from(data).toString('base64');
     case 'dense':
-      return encodeBytes(dense, data);
+      return marker + encodeBytes(dense, data);
   }
 }
 
+/** The package entry of the decoder for one codec and format. */
 function entryOf(codec: RealCodec, format: RealFormat): string {
-  if (codec === 'deflate') {
-    return format === 'base91' ? 'utfpack' : `utfpack/${format}`;
-  }
+  if (codec === 'deflate') return `utfpack/${format}`;
   return format === 'base91' ? 'utfpack/lzma' : `utfpack/lzma-${format}`;
 }
 
-function compressedBytes(data: Uint8Array, served: Served): number {
-  if (served === 'none') return data.length;
-  if (served === 'gzip') return gzipSync(data, { level: 9 }).length;
-  return brotliCompressSync(data, {
-    params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length;
-}
-
-const NO_DECODER = { min: 0, gzip: 0, brotli: 0 };
-
-export function estimate(
-  s: string,
-  entry: string,
-  served: Served,
-  decoders: Record<
-    string,
-    { min: number; gzip: number; brotli: number }
-  > = DECODER_BYTES,
-  decoderOnPage = true,
-): number {
-  const bytes = new TextEncoder().encode(s);
-  const decoder = decoderOnPage ? decoders[entry]! : NO_DECODER;
-  if (served === 'none') return bytes.length + decoder.min;
-  if (served === 'gzip') return compressedBytes(bytes, 'gzip') + decoder.gzip;
-  return compressedBytes(bytes, 'brotli') + decoder.brotli;
-}
-
-function stringCost(s: string, served: Served): number {
-  return compressedBytes(new TextEncoder().encode(s), served);
-}
-
-function decoderBytesOf(entry: string, served: Served, onPage = true): number {
-  if (!onPage) return 0;
-  const decoder = GLOBAL_DECODER_BYTES[entry];
-  if (decoder === undefined) {
+function decoderSize(decoders: DecoderSizes, entry: string): number {
+  const size = decoders[entry];
+  if (size === undefined) {
     throw new TypeError(`utfpack: no decoder size for ${entry}`);
   }
-  if (served === 'none') return decoder.min;
-  if (served === 'gzip') return decoder.gzip;
-  return decoder.brotli;
+  return size;
 }
 
 async function compressData(
@@ -402,7 +331,13 @@ function isWellFormed(s: string): boolean {
 function prepareEntries(
   files: Record<string, string | Uint8Array>,
 ): { name: string; data: Uint8Array }[] {
-  return Object.entries(files).map(([name, data]) => {
+  // Entries are stored in UTF-16 code unit order of their names, the same order
+  // as the Python packer, whatever order the object keys have (JS lists
+  // integer-like keys such as "10" first).
+  const sorted = Object.entries(files).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return sorted.map(([name, data]) => {
     if (!isWellFormed(name)) {
       throw new TypeError(`utfpack: malformed file name: ${name}`);
     }
@@ -422,33 +357,65 @@ function prepareEntries(
 }
 
 function validateOptions(opts: PackOptions): void {
-  if (
-    opts.codec !== undefined &&
-    !['auto', 'deflate', 'lzma'].includes(opts.codec)
-  ) {
-    throw new TypeError(`utfpack: unknown codec: ${String(opts.codec)}`);
+  if (opts.codec !== undefined) checkOneOf(opts.codec, CODECS, 'codec');
+  if (opts.format !== undefined) checkOneOf(opts.format, FORMATS, 'format');
+  if (opts.emit !== undefined) checkOneOf(opts.emit, EMIT_MODES, 'emit mode');
+  checkBoolean(opts.ascii, 'ascii');
+  checkBoolean(opts.embedDecoder, 'embedDecoder');
+  if (opts.ascii === true && opts.format === 'dense') {
+    throw new TypeError('utfpack: ascii cannot be combined with the dense format');
   }
-  if (
-    opts.format !== undefined &&
-    !['auto', 'base91', 'base64', 'dense'].includes(opts.format)
-  ) {
-    throw new TypeError(`utfpack: unknown format: ${String(opts.format)}`);
+}
+
+interface Candidate {
+  codec: RealCodec;
+  format: RealFormat;
+  entry: string;
+  /** one string per container, in the order of `containers` */
+  strings: string[];
+}
+
+/**
+ * Encodes every container with each codec and format that `opts` allows and
+ * returns the smallest candidate: the sum of the strings in UTF-8 bytes, plus
+ * the decoder of the entry (from `decoders`) with `embedDecoder`. All
+ * containers share one codec and format. The first candidate wins a tie.
+ */
+async function selectCandidate(
+  containers: readonly Uint8Array[],
+  opts: PackOptions,
+  decoders: DecoderSizes,
+): Promise<Candidate> {
+  const codecs =
+    opts.codec === undefined || opts.codec === 'auto' ? REAL_CODECS : [opts.codec];
+  const formats =
+    opts.format === undefined || opts.format === 'auto' ? REAL_FORMATS : [opts.format];
+  const allowDense = opts.ascii !== true;
+
+  let best: (Candidate & { size: number }) | undefined;
+
+  for (const codec of codecs) {
+    // Compress once per scene and per codec (do not redo it for each format)
+    const data: Uint8Array<ArrayBuffer>[] = [];
+    for (const container of containers) {
+      data.push(await compressData(container, codec));
+    }
+    for (const format of formats) {
+      if (format === 'dense' && !allowDense) continue;
+      const entry = entryOf(codec, format);
+      const strings = data.map((d) => encodeFormat(d, codec, format));
+      let size = opts.embedDecoder === true ? decoderSize(decoders, entry) : 0;
+      for (const string of strings) size += Buffer.byteLength(string, 'utf8');
+      if (best === undefined || size < best.size) {
+        best = { codec, format, entry, strings, size };
+      }
+    }
   }
-  if (
-    opts.served !== undefined &&
-    !['none', 'gzip', 'brotli'].includes(opts.served)
-  ) {
-    throw new TypeError(`utfpack: unknown served: ${String(opts.served)}`);
+
+  if (best === undefined) {
+    throw new TypeError('utfpack: no candidate format');
   }
-  if (
-    opts.emit !== undefined &&
-    !['module', 'string', 'script', 'html'].includes(opts.emit)
-  ) {
-    throw new TypeError(`utfpack: unknown emit mode: ${String(opts.emit)}`);
-  }
-  if (opts.cdn !== undefined && typeof opts.cdn !== 'boolean') {
-    throw new TypeError('utfpack: cdn must be a boolean');
-  }
+  return best;
 }
 
 export async function pack(
@@ -458,77 +425,32 @@ export async function pack(
   validateOptions(opts);
 
   const container = packContainer(prepareEntries(files));
-
-  const served = opts.served ?? 'none';
-  const decoders =
+  const { codec, format, entry, strings } = await selectCandidate(
+    [container],
+    opts,
     opts.emit === 'script' || opts.emit === 'html'
       ? GLOBAL_DECODER_BYTES
-      : DECODER_BYTES;
-  const codecOpt: RealCodec[] =
-    opts.codec === undefined || opts.codec === 'auto'
-      ? ['deflate', 'lzma']
-      : [opts.codec];
-  const formatOpt: RealFormat[] =
-    opts.format === undefined || opts.format === 'auto'
-      ? ['base91', 'base64', 'dense']
-      : [opts.format];
-  const allowDense =
-    opts.format !== 'auto' && opts.format !== undefined
-      ? true
-      : opts.utf8 === true;
-
-  const compressed = new Map<RealCodec, Uint8Array<ArrayBuffer>>();
-  const getCompressed = async (
-    codec: RealCodec,
-  ): Promise<Uint8Array<ArrayBuffer>> => {
-    const cached = compressed.get(codec);
-    if (cached !== undefined) return cached;
-    const value = await compressData(container, codec);
-    compressed.set(codec, value);
-    return value;
-  };
-
-  let best:
-    | {
-        codec: RealCodec;
-        format: RealFormat;
-        entry: string;
-        string: string;
-        size: number;
-      }
-    | undefined;
-
-  for (const codec of codecOpt) {
-    const data = await getCompressed(codec);
-    for (const format of formatOpt) {
-      if (format === 'dense' && !allowDense) continue;
-      const entry = entryOf(codec, format);
-      const string = encodeFormat(data, format);
-      const size = estimate(string, entry, served, decoders, opts.cdn !== true);
-      if (best === undefined || size < best.size) {
-        best = { codec, format, entry, string, size };
-      }
-    }
-  }
-
-  if (best === undefined) {
-    throw new TypeError('utfpack: no candidate format');
-  }
-
-  const module = `import{unpack}from"${best.entry}";export default unpack(${JSON.stringify(
-    best.string,
-  )});\n`;
+      : DECODER_BYTES,
+  );
+  const string = strings[0]!;
 
   return {
-    string: best.string,
-    codec: best.codec,
-    format: best.format,
-    entry: best.entry,
-    module,
+    string,
+    codec,
+    format,
+    entry,
+    module: moduleText(string, opts.embedDecoder === true ? entry : undefined),
   };
 }
 
 export type EmitMode = 'module' | 'string' | 'script' | 'html';
+
+/** Data only, or with `entry` a module that imports the decoder of that package entry. */
+function moduleText(string: string, entry?: string): string {
+  const data = JSON.stringify(string);
+  if (entry === undefined) return `export default ${data};\n`;
+  return `import{unpack}from${JSON.stringify(entry)};export default unpack(${data});\n`;
+}
 
 export interface EmitOptions {
   /** global variable that receives the data (script and html; default utfpackData) */
@@ -538,17 +460,17 @@ export interface EmitOptions {
   /** call unpackSync instead of unpack (script and html; lzma only) */
   sync?: boolean;
   /**
-   * script and html: put the global decoder in front of the data script
-   * (default true). false leaves the decoder out.
+   * Put the decoder of the chosen format into the output: script and html
+   * start with the inline classic decoder, module imports the package entry
+   * (`utfpack/lzma`) for a bundler. By default the output is data only and the
+   * page loads a decoder itself.
    */
-  decoder?: boolean;
-  /**
-   * CDN base (`jsdelivr`, `unpkg` or an http(s) URL). html puts a
-   * `<script src integrity crossorigin>` in place of the inline decoder; module
-   * imports the .mjs on the CDN. script and string are a TypeError (a classic
-   * script cannot load another synchronously).
-   */
-  cdn?: string;
+  embedDecoder?: boolean;
+}
+
+/** A piece of JS as it stands in the output: a line of a script, or a `<script>` element of html. */
+function scriptText(js: string, mode: 'script' | 'html'): string {
+  return mode === 'script' ? `${js}\n` : `<script>${js}</script>\n`;
 }
 
 function emitText(
@@ -559,9 +481,10 @@ function emitText(
   sync: boolean,
 ): string {
   const fn = sync ? 'unpackSync' : 'unpack';
-  const script = `globalThis.${name}=${global}.${fn}(${JSON.stringify(string)});\n`;
-  if (mode === 'script') return script;
-  return `<script>${script.slice(0, -1)}</script>\n`;
+  return scriptText(
+    `globalThis.${name}=${global}.${fn}(${JSON.stringify(string)});`,
+    mode,
+  );
 }
 
 function checkEmitOptions(
@@ -577,71 +500,50 @@ function checkEmitOptions(
   return { global, sync };
 }
 
-// cdn は html（クラシックの tag）と module（.mjs の import）だけ。CDN のクラシック版の
-// グローバルは utfpack で、復号器を省く指定とは両立しない。
-function checkCdnMode(mode: EmitMode, opts: EmitOptions): void {
-  if (mode !== 'html' && mode !== 'module') {
-    throw new TypeError(
-      `utfpack: cdn needs emit html or module, not ${mode}` +
-        (mode === 'script'
-          ? ' (a classic script cannot load another script synchronously)'
-          : ''),
-    );
-  }
-  if (mode === 'html') {
-    if (opts.decoder === false) {
-      throw new TypeError('utfpack: cdn cannot be combined with decoder: false');
-    }
-    if (opts.global !== undefined && opts.global !== 'utfpack') {
-      throw new TypeError(
-        'utfpack: cdn cannot be combined with a global name (the CDN file defines utfpack)',
-      );
-    }
-  }
-}
-
-async function decoderPrefix(
+/**
+ * The script and html output: with `embed` the inline decoder of `entry`, then
+ * one data script per name, each assigning the unpacked data to that global.
+ */
+async function emitScripts(
+  strings: readonly (readonly [name: string, string: string])[],
   entry: string,
   mode: 'script' | 'html',
+  embed: boolean,
   global: string,
+  sync: boolean,
 ): Promise<string> {
-  const decoder = await decoderScript(entry, { global });
-  return mode === 'script' ? `${decoder}\n` : `<script>${decoder}</script>\n`;
+  let out = '';
+  if (embed) out = scriptText(await decoderScript(entry, { global }), mode);
+  for (const [name, string] of strings) {
+    out += emitText(string, mode, name, global, sync);
+  }
+  return out;
 }
 
 /**
- * Renders a pack() result. 'module' and 'string' return the result as is.
- * 'script' and 'html' return the global decoder followed by the data script
- * (`opts.decoder: false` leaves the decoder out).
+ * Renders a pack() result. 'string' returns the string. 'module' returns
+ * `export default "<string>";`, or with `embedDecoder` a module that imports
+ * the decoder from the package entry and exports the unpacked data. 'script'
+ * and 'html' return the data script, after the inline decoder with
+ * `embedDecoder`.
  */
 export async function emit(
   result: PackResult,
   mode: EmitMode,
   opts: EmitOptions = {},
 ): Promise<string> {
-  if (!['module', 'string', 'script', 'html'].includes(mode)) {
-    throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
-  }
-  if (opts.cdn !== undefined) checkCdnMode(mode, opts);
+  checkOneOf(mode, EMIT_MODES, 'emit mode');
+  checkBoolean(opts.embedDecoder, 'embedDecoder');
+  const embed = opts.embedDecoder === true;
   if (mode === 'module') {
-    if (opts.cdn === undefined) return result.module;
-    const url = cdnUrl(opts.cdn, result.entry, 'mjs');
-    return `import{unpack}from${JSON.stringify(url)};export default unpack(${JSON.stringify(
-      result.string,
-    )});\n`;
+    return moduleText(result.string, embed ? result.entry : undefined);
   }
   if (mode === 'string') return result.string;
   const name = opts.name ?? 'utfpackData';
   checkIdentifier(name, 'name');
   const { global, sync } = checkEmitOptions(result.codec, opts);
   checkNotGlobal(name, global, 'name');
-  const decoder =
-    opts.cdn !== undefined
-      ? cdnTag(result.entry, opts.cdn)
-      : opts.decoder === false
-        ? ''
-        : await decoderPrefix(result.entry, mode, global);
-  return decoder + emitText(result.string, mode, name, global, sync);
+  return emitScripts([[name, result.string]], result.entry, mode, embed, global, sync);
 }
 
 export interface SceneResult {
@@ -677,51 +579,8 @@ export async function packScenes(
     packContainer(prepareEntries(scenes[name]!)),
   );
 
-  const served = opts.served ?? 'none';
-  const codecOpt: RealCodec[] =
-    opts.codec === undefined || opts.codec === 'auto'
-      ? ['deflate', 'lzma']
-      : [opts.codec];
-  const formatOpt: RealFormat[] =
-    opts.format === undefined || opts.format === 'auto'
-      ? ['base91', 'base64', 'dense']
-      : [opts.format];
-  const allowDense =
-    opts.format !== 'auto' && opts.format !== undefined
-      ? true
-      : opts.utf8 === true;
-
-  let best:
-    | {
-        codec: RealCodec;
-        format: RealFormat;
-        entry: string;
-        strings: string[];
-        size: number;
-      }
-    | undefined;
-
-  for (const codec of codecOpt) {
-    // 圧縮は場面ごと・codec ごとに 1 回だけ（format ごとにやり直さない）
-    const data: Uint8Array<ArrayBuffer>[] = [];
-    for (const container of containers) {
-      data.push(await compressData(container, codec));
-    }
-    for (const format of formatOpt) {
-      if (format === 'dense' && !allowDense) continue;
-      const entry = entryOf(codec, format);
-      const strings = data.map((d) => encodeFormat(d, format));
-      let size = decoderBytesOf(entry, served, opts.cdn !== true);
-      for (const string of strings) size += stringCost(string, served);
-      if (best === undefined || size < best.size) {
-        best = { codec, format, entry, strings, size };
-      }
-    }
-  }
-
-  if (best === undefined) {
-    throw new TypeError('utfpack: no candidate format');
-  }
+  // Scene output is only script / html, so the decoder is counted at the size of the classic build
+  const best = await selectCandidate(containers, opts, GLOBAL_DECODER_BYTES);
 
   const strings: Record<string, string> = {};
   names.forEach((name, i) => setOwn(strings, name, best.strings[i]!));
@@ -738,10 +597,8 @@ export async function emitScenes(
   mode: 'script' | 'html',
   opts: EmitOptions = {},
 ): Promise<string> {
-  if (mode !== 'script' && mode !== 'html') {
-    throw new TypeError(`utfpack: unknown emit mode: ${String(mode)}`);
-  }
-  if (opts.cdn !== undefined) checkCdnMode(mode, opts);
+  checkOneOf(mode, ['script', 'html'], 'emit mode');
+  checkBoolean(opts.embedDecoder, 'embedDecoder');
   const { global, sync } = checkEmitOptions(result.codec, opts);
   const names = Object.keys(result.strings);
   for (const name of names) {
@@ -749,11 +606,12 @@ export async function emitScenes(
     checkNotGlobal(name, global, 'scene name');
   }
 
-  let out = '';
-  if (opts.cdn !== undefined) out += cdnTag(result.entry, opts.cdn);
-  else if (opts.decoder !== false) out += await decoderPrefix(result.entry, mode, global);
-  for (const name of names) {
-    out += emitText(result.strings[name]!, mode, name, global, sync);
-  }
-  return out;
+  return emitScripts(
+    names.map((name) => [name, result.strings[name]!]),
+    result.entry,
+    mode,
+    opts.embedDecoder === true,
+    global,
+    sync,
+  );
 }

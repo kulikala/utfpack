@@ -65,6 +65,7 @@ describe('lzma: LZMA-JS with a known size', () => {
     ['one byte', new Uint8Array([0x42])],
     ['random', randomBytes(64 * 1024, 0x12345678)],
     ['repeated', multiply('abc', 10000)],
+    // Multibyte sample: Japanese text with an emoji exercises non-ASCII text handling
     ['Japanese', multiply('吾輩は猫である。', 2000)],
   ];
 

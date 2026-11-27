@@ -27,15 +27,15 @@ async function main(): Promise<void> {
 
   console.log('## Decoder bundle size');
   console.log();
-  console.log('| Entry | Codec + format | Raw bytes | gzip -9 | brotli 11 | Budget | Result |');
-  console.log('|---|---|---:|---:|---:|---:|---|');
+  console.log('| Entry | Codec + format | Raw bytes | Budget | Result |');
+  console.log('|---|---|---:|---:|---|');
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const m = measured[i]!;
     const pass = m.min <= entry.budget;
     if (!pass) failed = true;
     console.log(
-      `| ${entry.entry} | ${entry.label} | ${m.min} | ${m.gzip} | ${m.brotli} | ${entry.budget} | ${
+      `| ${entry.entry} | ${entry.label} | ${m.min} | ${entry.budget} | ${
         pass ? 'PASS' : 'FAIL'
       } |`,
     );
@@ -44,33 +44,20 @@ async function main(): Promise<void> {
 
   console.log('## DECODER_BYTES (src/pack.ts)');
   console.log();
-  console.log('| Entry | Metric | Measured | DECODER_BYTES | Result |');
-  console.log('|---|---|---:|---:|---|');
+  console.log('| Entry | Measured | DECODER_BYTES | Result |');
+  console.log('|---|---:|---:|---|');
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const m = measured[i]!;
-    const constant = DECODER_BYTES[entry.entry];
-    const actual = { min: m.min, gzip: m.gzip, brotli: m.brotli };
-    for (const metric of ['min', 'gzip', 'brotli'] as const) {
-      const expected = constant?.[metric];
-      const pass = expected === actual[metric];
-      if (!pass) failed = true;
-      console.log(
-        `| ${entry.entry} | ${metric} | ${actual[metric]} | ${expected ?? 'missing'} | ${
-          pass ? 'PASS' : 'FAIL'
-        } |`,
-      );
-    }
-    if (
-      constant === undefined ||
-      constant.min !== actual.min ||
-      constant.gzip !== actual.gzip ||
-      constant.brotli !== actual.brotli
-    ) {
+    const expected = DECODER_BYTES[entry.entry];
+    const pass = expected === m.min;
+    if (!pass) failed = true;
+    console.log(
+      `| ${entry.entry} | ${m.min} | ${expected ?? 'missing'} | ${pass ? 'PASS' : 'FAIL'} |`,
+    );
+    if (!pass) {
       console.log();
-      console.log(
-        `  correct DECODER_BYTES[${JSON.stringify(entry.entry)}] = { min: ${actual.min}, gzip: ${actual.gzip}, brotli: ${actual.brotli} };`,
-      );
+      console.log(`  correct DECODER_BYTES[${JSON.stringify(entry.entry)}] = ${m.min};`);
       console.log();
     }
   }
@@ -85,35 +72,21 @@ async function main(): Promise<void> {
     const measuredFile = measureGlobalFile(g.file);
     const text = measuredFile.text;
     globalTexts.push({ file: g.file, text });
-    const actual = {
-      min: measuredFile.min,
-      gzip: measuredFile.gzip,
-      brotli: measuredFile.brotli,
-    };
-    const budgetPass = actual.min <= g.budget;
+    const actual = measuredFile.min;
+    const budgetPass = actual <= g.budget;
     if (!budgetPass) failed = true;
     console.log(
-      `| ${g.file} | min (budget) | ${actual.min} | ${g.budget} | ${budgetPass ? 'PASS' : 'FAIL'} |`,
+      `| ${g.file} | min (budget) | ${actual} | ${g.budget} | ${budgetPass ? 'PASS' : 'FAIL'} |`,
     );
-    const constant = GLOBAL_DECODER_BYTES[g.entry];
-    for (const metric of ['min', 'gzip', 'brotli'] as const) {
-      const expected = constant?.[metric];
-      const pass = expected === actual[metric];
-      if (!pass) failed = true;
-      console.log(
-        `| ${g.file} | ${metric} | ${actual[metric]} | ${expected ?? 'missing'} | ${pass ? 'PASS' : 'FAIL'} |`,
-      );
-    }
-    if (
-      constant === undefined ||
-      constant.min !== actual.min ||
-      constant.gzip !== actual.gzip ||
-      constant.brotli !== actual.brotli
-    ) {
+    const expected = GLOBAL_DECODER_BYTES[g.entry];
+    const pass = expected === actual;
+    if (!pass) failed = true;
+    console.log(
+      `| ${g.file} | min | ${actual} | ${expected ?? 'missing'} | ${pass ? 'PASS' : 'FAIL'} |`,
+    );
+    if (!pass) {
       console.log();
-      console.log(
-        `  correct GLOBAL_DECODER_BYTES[${JSON.stringify(g.entry)}] = { min: ${actual.min}, gzip: ${actual.gzip}, brotli: ${actual.brotli} };`,
-      );
+      console.log(`  correct GLOBAL_DECODER_BYTES[${JSON.stringify(g.entry)}] = ${actual};`);
       console.log();
     }
     const starts = text.startsWith('var utfpack=');
@@ -138,10 +111,10 @@ async function main(): Promise<void> {
   }
   console.log();
 
-  console.log('## CDN modules (dist/cdn/*.mjs)');
+  console.log('## Single-file modules (dist/cdn/*.mjs)');
   console.log();
-  console.log('| File | Raw bytes | gzip -9 | brotli 11 | Budget | Result |');
-  console.log('|---|---:|---:|---:|---:|---|');
+  console.log('| File | Raw bytes | Budget | Result |');
+  console.log('|---|---:|---:|---|');
   const cdnTexts: { file: string; text: string }[] = [];
   for (const c of cdnMjsEntries) {
     const m = measureCdnFile(c.file);
@@ -149,12 +122,12 @@ async function main(): Promise<void> {
     const pass = m.min <= c.budget;
     if (!pass) failed = true;
     console.log(
-      `| ${c.file} | ${m.min} | ${m.gzip} | ${m.brotli} | ${c.budget} | ${pass ? 'PASS' : 'FAIL'} |`,
+      `| ${c.file} | ${m.min} | ${c.budget} | ${pass ? 'PASS' : 'FAIL'} |`,
     );
   }
   console.log();
 
-  console.log('## CDN modules: forbidden sequences');
+  console.log('## Single-file modules: forbidden sequences');
   console.log();
   console.log('| File | Found | Result |');
   console.log('|---|---|---|');

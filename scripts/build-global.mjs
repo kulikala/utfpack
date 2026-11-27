@@ -4,6 +4,7 @@ import vm from 'node:vm';
 
 const entries = [
   ['dist/index.js', 'utfpack.js'],
+  ['dist/base91-entry.js', 'base91.js'],
   ['dist/base64.js', 'base64.js'],
   ['dist/dense.js', 'dense.js'],
   ['dist/lzma-entry.js', 'lzma.js'],
@@ -13,8 +14,8 @@ const entries = [
 
 mkdirSync('dist/global', { recursive: true });
 
-// 出力は classic script として読めること、新しい vm コンテキストで実行すると
-// utfpack.unpack が関数になること（import / export の取り残しや組み替えの崩れはここで落ちる）。
+// The output must load as a classic script, and running it in a fresh vm context must make
+// utfpack.unpack a function (leftover import / export or broken rewriting fails here).
 function check(text, output) {
   try {
     new vm.Script(text, { filename: output });
@@ -35,6 +36,7 @@ for (const [input, output] of entries) {
     entryPoints: [input],
     bundle: true,
     format: 'esm',
+    target: 'es2022',
     minify: true,
     charset: 'utf8',
     platform: 'browser',
@@ -46,8 +48,8 @@ for (const [input, output] of entries) {
     console.error(`build-global: no output for ${input}`);
     process.exit(1);
   }
-  // ESM のまま束ね、末尾の export を IIFE の戻り値に組み替える。
-  // esbuild の iife 出力は CommonJS 互換の補助関数（約 450 バイト）を付けるので使わない。
+  // Bundle as ESM, then rewrite the trailing export into the return value of an IIFE.
+  // esbuild's iife output adds CommonJS-compatible helpers (about 450 bytes), so it is not used.
   const esm = file.text.trimEnd();
   const match = /export\{([^}]*)\};?$/.exec(esm);
   if (match === null) {

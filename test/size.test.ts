@@ -12,7 +12,7 @@ import {
   measureGlobalFile,
 } from '../scripts/measure.ts';
 
-// min・gzip -9・brotli 11 は scripts/size.ts と同じ計測（scripts/measure.ts）
+// Byte size after minify uses the same measurement as scripts/size.ts (scripts/measure.ts)
 
 function pythonConstants(): {
   d: typeof DECODER_BYTES;
@@ -33,23 +33,40 @@ function pythonConstants(): {
 }
 
 describe('decoder sizes', () => {
-  for (const { entry } of esmEntries) {
-    test(`${entry}: DECODER_BYTES equals the measured ESM bundle`, async () => {
+  test('seven entries: the universal decoder and one per format', () => {
+    const entries = [
+      'utfpack',
+      'utfpack/base91',
+      'utfpack/base64',
+      'utfpack/dense',
+      'utfpack/lzma',
+      'utfpack/lzma-base64',
+      'utfpack/lzma-dense',
+    ];
+    expect(Object.keys(DECODER_BYTES)).toEqual(entries);
+    expect(Object.keys(GLOBAL_DECODER_BYTES)).toEqual(entries);
+    expect(esmEntries.map((e) => e.entry)).toEqual(entries);
+    expect(globalEntries.map((e) => e.entry)).toEqual(entries);
+    expect(cdnMjsEntries.map((e) => e.entry)).toEqual(entries);
+  });
+
+  for (const { entry, budget } of esmEntries) {
+    test(`${entry}: DECODER_BYTES equals the measured ESM bundle, within ${budget} bytes`, async () => {
       const m = await measureEsm(entry);
-      expect(
-        { min: m.min, gzip: m.gzip, brotli: m.brotli },
-        `correct DECODER_BYTES[${JSON.stringify(entry)}]`,
-      ).toEqual(DECODER_BYTES[entry]);
+      expect(m.min, `${entry} budget`).toBeLessThanOrEqual(budget);
+      expect(m.min, `correct DECODER_BYTES[${JSON.stringify(entry)}]`).toBe(
+        DECODER_BYTES[entry],
+      );
     });
   }
 
-  for (const { entry, file } of globalEntries) {
-    test(`${file}: GLOBAL_DECODER_BYTES equals the measured file`, () => {
+  for (const { entry, file, budget } of globalEntries) {
+    test(`${file}: GLOBAL_DECODER_BYTES equals the measured file, within ${budget} bytes`, () => {
       const m = measureGlobalFile(file);
-      expect(
-        { min: m.min, gzip: m.gzip, brotli: m.brotli },
-        `correct GLOBAL_DECODER_BYTES[${JSON.stringify(entry)}]`,
-      ).toEqual(GLOBAL_DECODER_BYTES[entry]);
+      expect(m.min, `${file} budget`).toBeLessThanOrEqual(budget);
+      expect(m.min, `correct GLOBAL_DECODER_BYTES[${JSON.stringify(entry)}]`).toBe(
+        GLOBAL_DECODER_BYTES[entry],
+      );
     });
   }
 

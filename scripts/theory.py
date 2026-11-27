@@ -30,7 +30,7 @@ def main():
     rows = [
         ("All Unicode scalar values", positive_root(128, 1920, 61440, 1048576)),
         ("base122 exclusions", positive_root(122, 1920, 61438, 1048576)),
-        ("utfpack `dense`", positive_root(91, 1888, 61403, 0)),
+        ("utfpack `dense`", positive_root(91, 1878, 61371, 0)),
         ("utfpack `base91`", 91.0),
         ("base122 (7 bits)", 128.0),
         ("base64 (6 bits)", 64.0),
@@ -44,8 +44,6 @@ def main():
         bits = math.log2(lam)
         overhead = 8 / bits - 1
         print(f"| {name} | {lam:.2f} | {bits:.3f} | +{overhead * 100:.1f}% |")
-    print()
-    print("Under HTTP gzip/brotli, see Benchmarks")
     return 0
 
 
