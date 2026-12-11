@@ -20,13 +20,13 @@ export interface EsmEntry {
 }
 
 export const esmEntries: EsmEntry[] = [
-  { entry: 'utfpack', label: 'all six formats', deflate: false, budget: 6500 },
+  { entry: 'utfpack', label: 'all six formats', deflate: false, budget: 7900 },
   { entry: 'utfpack/base91', label: 'deflate + base91', deflate: true, budget: 1500 },
   { entry: 'utfpack/base64', label: 'deflate + base64', deflate: true, budget: 1200 },
-  { entry: 'utfpack/dense', label: 'deflate + dense', deflate: true, budget: 3300 },
+  { entry: 'utfpack/dense', label: 'deflate + dense', deflate: true, budget: 4600 },
   { entry: 'utfpack/lzma', label: 'LZMA + base91', deflate: false, budget: 3900 },
   { entry: 'utfpack/lzma-base64', label: 'LZMA + base64', deflate: false, budget: 3600 },
-  { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 5800 },
+  { entry: 'utfpack/lzma-dense', label: 'LZMA + dense', deflate: false, budget: 7100 },
 ];
 
 export interface GlobalEntry {
@@ -36,13 +36,13 @@ export interface GlobalEntry {
 }
 
 export const globalEntries: GlobalEntry[] = [
-  { entry: 'utfpack', file: 'utfpack.js', budget: 6700 },
+  { entry: 'utfpack', file: 'utfpack.js', budget: 8100 },
   { entry: 'utfpack/base91', file: 'base91.js', budget: 1500 },
   { entry: 'utfpack/base64', file: 'base64.js', budget: 1200 },
-  { entry: 'utfpack/dense', file: 'dense.js', budget: 3300 },
+  { entry: 'utfpack/dense', file: 'dense.js', budget: 4700 },
   { entry: 'utfpack/lzma', file: 'lzma.js', budget: 4000 },
   { entry: 'utfpack/lzma-base64', file: 'lzma-base64.js', budget: 3700 },
-  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 5800 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.js', budget: 7200 },
 ];
 
 export interface CdnEntry {
@@ -53,13 +53,13 @@ export interface CdnEntry {
 
 // .mjs files in dist/cdn (single-file ESM)
 export const cdnMjsEntries: CdnEntry[] = [
-  { entry: 'utfpack', file: 'utfpack.mjs', budget: 6700 },
+  { entry: 'utfpack', file: 'utfpack.mjs', budget: 8000 },
   { entry: 'utfpack/base91', file: 'base91.mjs', budget: 1500 },
   { entry: 'utfpack/base64', file: 'base64.mjs', budget: 1200 },
-  { entry: 'utfpack/dense', file: 'dense.mjs', budget: 3300 },
+  { entry: 'utfpack/dense', file: 'dense.mjs', budget: 4700 },
   { entry: 'utfpack/lzma', file: 'lzma.mjs', budget: 4000 },
   { entry: 'utfpack/lzma-base64', file: 'lzma-base64.mjs', budget: 3700 },
-  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.mjs', budget: 5800 },
+  { entry: 'utfpack/lzma-dense', file: 'lzma-dense.mjs', budget: 7200 },
 ];
 
 export const dangerous: { label: string; test: (text: string) => boolean }[] = [

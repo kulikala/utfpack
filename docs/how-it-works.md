@@ -49,13 +49,13 @@ Seven entries; sizes are minified bytes, as in [Loading the decoder](decoder.md#
 
 | Entry | Reads | Classic `.js` | `.mjs` | Bundler adds |
 |---|---|---:|---:|---:|
-| `utfpack` | all six | 6,650 | 6,625 | 6,436 |
+| `utfpack` | all six | 8,008 | 7,983 | 7,794 |
 | `utfpack/base91` | `A` | 1,493 | 1,465 | 1,447 |
 | `utfpack/base64` | `B` | 1,189 | 1,161 | 1,143 |
-| `utfpack/dense` | `C` | 3,284 | 3,256 | 3,238 |
+| `utfpack/dense` | `C` | 4,635 | 4,607 | 4,587 |
 | `utfpack/lzma` | `D` | 3,954 | 3,929 | 3,894 |
 | `utfpack/lzma-base64` | `E` | 3,650 | 3,625 | 3,590 |
-| `utfpack/lzma-dense` | `F` | 5,773 | 5,748 | 5,713 |
+| `utfpack/lzma-dense` | `F` | 7,131 | 7,106 | 7,071 |
 
 Codecs:
 
@@ -70,7 +70,16 @@ Encodings (the UTF-8 size of the text is the compressed size times the factor in
 
 ### The dense alphabet
 
-The dense alphabet has 91 one-byte, 1,878 two-byte and 61,371 three-byte characters. It is chosen from the characters U+00A0 to U+FFFD with these exclusions: surrogates, noncharacters (U+FDD0 to U+FDEF), U+FEFF, the line and paragraph separators U+2028 and U+2029, and the 42 Unicode format characters (category Cf, characters that steer text direction or joining without showing a glyph). That leaves no control characters and no format characters: no text-direction controls (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069 and others), no zero-width characters (U+200B to U+200D, U+2060), no soft hyphen (U+00AD). The table follows Unicode 17 character data. The alphabet still contains combining marks and right-to-left letters, which editors may display oddly and which Unicode normalization (a text step that rewrites characters into equivalent forms) can change, so a dense module is generated text that should not be edited.
+The dense alphabet is the set of characters a dense string is written in: 91 characters that take one byte in UTF-8, 1,142 that take two and 44,334 that take three, derived from the Unicode 17 character data by `scripts/dense-alphabet.py`. The alphabet is chosen so that a dense string survives the text processing it may meet between the packer and the page: Unicode normalization (NFC, NFD, NFKC or NFKD, steps that rewrite characters into equivalent forms, which some editors, form submissions and text pipelines apply), servers that reject text containing U+FFFD as a sign of damaged text, and tools that remove invisible characters. The alphabet therefore leaves out these characters:
+
+- control characters, format characters (category Cf: text-direction controls, zero-width characters, the soft hyphen, U+FEFF), unassigned code points, surrogates and noncharacters, and the line and paragraph separators U+2028 and U+2029;
+- whitespace other than the ASCII space, and default ignorable characters, which renderers hide (variation selectors and Hangul fillers, for example);
+- combining marks, which attach to the character before them;
+- the object replacement character U+FFFC and the replacement character U+FFFD;
+- every character that normalization changes or merges with the character before it;
+- in the one-byte class, `"`, `<`, `\` and `` ` ``, so that a dense string fits in a double-quoted JS string or a template literal without escapes and cannot end an HTML `<script>` element early.
+
+With these characters left out, normalization leaves a dense string unchanged. Trimming is the one common step the alphabet does not withstand: the alphabet contains the ASCII space, and a dense string can end with a space that is part of the data. The alphabet also contains right-to-left letters, which an editor displays in right-to-left order (Unicode bidirectional display) without changing the string, so the string is hard to edit by hand. Treat a dense module as generated text: do not edit or trim it.
 
 ## Choosing
 

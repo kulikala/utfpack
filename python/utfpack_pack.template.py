@@ -81,23 +81,23 @@ __all__ = [
 # (ES modules) and GLOBAL_DECODER_BYTES (classic scripts) in src/pack.ts.
 # 'utfpack' decodes all six formats, the other entries one each.
 DECODER_BYTES = {
-    'utfpack': 6436,
+    'utfpack': 7794,
     'utfpack/base91': 1447,
     'utfpack/base64': 1143,
-    'utfpack/dense': 3238,
+    'utfpack/dense': 4587,
     'utfpack/lzma': 3894,
     'utfpack/lzma-base64': 3590,
-    'utfpack/lzma-dense': 5713,
+    'utfpack/lzma-dense': 7071,
 }
 
 GLOBAL_DECODER_BYTES = {
-    'utfpack': 6650,
+    'utfpack': 8008,
     'utfpack/base91': 1493,
     'utfpack/base64': 1189,
-    'utfpack/dense': 3284,
+    'utfpack/dense': 4635,
     'utfpack/lzma': 3954,
     'utfpack/lzma-base64': 3650,
-    'utfpack/lzma-dense': 5773,
+    'utfpack/lzma-dense': 7131,
 }
 
 # The package version (package.json).
@@ -235,30 +235,45 @@ def encode_base64(data):
 # wide) in blocks of L = 1024 bytes of output; the same profile as `dense` in
 # src/profiles.ts.
 
-# The 2-byte and 3-byte classes leave out the format characters (general
-# category Cf) as fixed ranges: U+00AD, U+0600-0605, U+061C, U+06DD, U+070F;
-# U+0890, U+0891, U+08E2, U+180E, U+200B-200F, U+202A-202E, U+2060-2064,
-# U+2066-206F, U+FFF9-FFFB.
-_DENSE_COUNTS = (91, 1878, 61371)
-_DENSE_WIDTHS = (1, 2, 3)
-_DENSE_RANGES = (
-    (0x20, 2, 0x23, 25, 0x3D, 31, 0x5D, 3, 0x61, 30),
-    (0xA0, 13, 0xAE, 1362, 0x606, 22, 0x61D, 192, 0x6DE, 49, 0x710, 240),
-    (
-        0x800, 144,
-        0x892, 80,
-        0x8E3, 3883,
-        0x180F, 2044,
-        0x2010, 24,
-        0x202F, 49,
-        0x2065, 1,
-        0x2070, 46992,
-        0xE000, 7632,
-        0xFDF0, 271,
-        0xFF00, 249,
-        0xFFFC, 2,
-    ),
+# The table is DENSE_TABLE in src/profiles.ts, derived by
+# scripts/dense-alphabet.py. Each class is a list of ranges: the gap from the
+# end of the previous range, then the length, each a little-endian base-32
+# number whose digits of 32 or more are followed by more digits.
+_DENSE_TABLE = (
+    "W121P1V131U",
+    "X57111211124231316191625261916251H2K29161827262I2OW12D2JP162G2a1226Ey39V625Rm34133311HH177P517P3123162113143A1V1M2113143N2B7t12D42226262C22s11c12k11323k111121219R46HAB1155a1LG144d2111G128162214W1211UTv2B1Eh19732",
+    "WW2M4191317F1P511B5W1Gg1w1b117121531I1F22T48222M17113431G1H24O76422M17112122Y119A2311E9131M17121531I1F24C71B8222M17121531X134IB11633121132111232333CM1LLA8131N1G31Q312224A7A39131N1A1531U3124A12H9131f121G2431A4Q5I3O191127VA41Cm111C88Db1211151O111A11A125119A42W1C1B2R1111142314141414141C13O125n18161Db1c114KN443132734DC11A4e111512i11Y3No1Rc4142711142f1142X1142711142F1v1142Z25T3Q6s2262WK1S3v27IDJ329IED13Fq1W193A6A6B5A6v2752Y1115c2AVX113g125Bi14Q6B3v17t1h1A6A6Et2111111111131X1H81T9C3UDu1Me1NF3-15h12BB1L41612315i131B1I1SD1Y1X84w26m81151C3183212411183D17X281PY2131B12252311111114131716456m19124A2I1U3q114121N1115212G1212111M111A52222622222Y14m1464x12_7MBW5Xf11d33b31t42c82n3325j111512u181FN9717171717171717X1-2Y1Q141p2z7G1f16611351B111111111111111111111112111116212121212M12612C111111111111111111111112111116212121212M12437h1W32Ec29He28l11WCjaS3t19yAKl141AU4m2268m31i3O32813141N544A6u1Ao1QCOD1c18POU7l1ED1B471P1f1N3184A2V3o11132252111OG55C6262697171i149124p3814AszAN4n1aW2We6k821112A1111223eCX1hBIW22s18j13b22i11",
 )
+_DENSE_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+
+
+def _expand_table(s):
+    ranges = []
+    pos = [0]
+
+    def number():
+        n = 0
+        shift = 0
+        while True:
+            d = _DENSE_DIGITS.index(s[pos[0]])
+            pos[0] += 1
+            if d < 32:
+                return n + (d << shift)
+            n += (d - 32) << shift
+            shift += 5
+
+    end = 0
+    while pos[0] < len(s):
+        start = end + number()
+        length = number()
+        ranges.append((start, length))
+        end = start + length
+    return ranges
+
+
+_DENSE_RANGES = tuple(_expand_table(t) for t in _DENSE_TABLE)
+_DENSE_COUNTS = tuple(sum(length for _, length in r) for r in _DENSE_RANGES)
+_DENSE_WIDTHS = (1, 2, 3)
 _DENSE_L = 1024
 
 
@@ -278,9 +293,8 @@ class _Dense(object):
         self.chars = []
         for ranges, count in zip(_DENSE_RANGES, counts):
             table = []
-            for i in range(0, len(ranges), 2):
-                start = ranges[i]
-                table.extend(chr(start + k) for k in range(ranges[i + 1]))
+            for start, length in ranges:
+                table.extend(chr(start + k) for k in range(length))
             if len(table) != count:
                 raise _error('dense range total %d != count %d'
                              % (len(table), count))

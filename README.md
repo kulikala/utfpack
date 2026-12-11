@@ -9,7 +9,7 @@ When the page cannot load the decoder from a host, `--embed-decoder` puts the de
 ## What it saves, what it costs
 
 - Measured in bytes of the written file, which holds the data only (the decoder is a separate file), text of hundreds of KB to a few MB comes out about 70% smaller than the same files as plain strings in a JS module, tens of KB about 55% smaller, and a few KB about 40% smaller. Many small files packed together save the most, because they are compressed as one.
-- The decoder is a separate file of 1 to 7 KB that the page loads once. With `--embed-decoder` the output carries it, which uses up most of the saving for a few KB of data.
+- The decoder is a separate file of 1 to 8 KB that the page loads once. With `--embed-decoder` the output carries it, which uses up most of the saving for a few KB of data.
 - The browser decodes the string before the page can use the files. On a recent desktop computer this takes up to about a tenth of a second per MB of text, depending on the codec and format; plain strings need no such step.
 
 `npx utfpack stats assets --base assets` measures your own files. [Benchmarks](docs/benchmarks.md) has the measured data sets, conditions and figures.
@@ -173,7 +173,7 @@ Decoding runs in the browser. Deflate strings need `DecompressionStream('deflate
 
 - utfpack provides no encryption and no checksum. A damaged string can unpack to different content without an error.
 - A base91 string contains `'`, `&`, `$`, `{` and spaces, and can start or end with a space. Put it in a double-quoted JS string (as `pack` does), not in a single-quoted or template literal or an HTML attribute, and do not trim it.
-- A dense string contains spaces, combining marks and right-to-left letters, but no control characters and no Unicode format characters. An editor may display it oddly, and an editor or a Unicode normalization step can change it. Treat a dense module as generated and do not edit it.
+- A dense string contains spaces and right-to-left letters, but no control characters, format characters, combining marks or U+FFFD, and Unicode normalization leaves it unchanged. It can end with a space that is part of the data, and an editor shows its right-to-left letters in right-to-left order, which makes it hard to edit by hand. Treat a dense module as generated: do not edit or trim it.
 - A decoder loaded from a host needs network access to that host. `--embed-decoder` removes that condition.
 - File names and string contents must be well-formed Unicode, and names must be unique; `pack` stops with an error otherwise.
 - The Node packer's LZMA is written in JavaScript, so packing several MB can take tens of seconds, and `pack` prints nothing until it finishes.

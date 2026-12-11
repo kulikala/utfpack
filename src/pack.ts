@@ -60,24 +60,24 @@ type DecoderSizes = Record<string, number>;
 
 /** The decoders as ES modules: `import{unpack}from"<entry>"` bundled and minified. */
 export const DECODER_BYTES: DecoderSizes = {
-  utfpack: 6436,
+  utfpack: 7794,
   'utfpack/base91': 1447,
   'utfpack/base64': 1143,
-  'utfpack/dense': 3238,
+  'utfpack/dense': 4587,
   'utfpack/lzma': 3894,
   'utfpack/lzma-base64': 3590,
-  'utfpack/lzma-dense': 5713,
+  'utfpack/lzma-dense': 7071,
 };
 
 /** The decoders as classic scripts (dist/global, dist/cdn/*.js). */
 export const GLOBAL_DECODER_BYTES: DecoderSizes = {
-  utfpack: 6650,
+  utfpack: 8008,
   'utfpack/base91': 1493,
   'utfpack/base64': 1189,
-  'utfpack/dense': 3284,
+  'utfpack/dense': 4635,
   'utfpack/lzma': 3954,
   'utfpack/lzma-base64': 3650,
-  'utfpack/lzma-dense': 5773,
+  'utfpack/lzma-dense': 7131,
 };
 
 /** The package entries: `utfpack` decodes all six formats, the others one each. */

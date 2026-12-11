@@ -8,13 +8,13 @@ The package ships seven decoders as prebuilt files under `dist/cdn/`. Each decod
 
 | Decoder | Package entry | Reads | `.js` | `.mjs` | Bundler adds |
 |---|---|---|---:|---:|---:|
-| `utfpack` | `utfpack` | all six formats | 6,650 | 6,625 | 6,436 |
+| `utfpack` | `utfpack` | all six formats | 8,008 | 7,983 | 7,794 |
 | `base91` | `utfpack/base91` | `A` (deflate, base91) | 1,493 | 1,465 | 1,447 |
 | `base64` | `utfpack/base64` | `B` (deflate, base64) | 1,189 | 1,161 | 1,143 |
-| `dense` | `utfpack/dense` | `C` (deflate, dense) | 3,284 | 3,256 | 3,238 |
+| `dense` | `utfpack/dense` | `C` (deflate, dense) | 4,635 | 4,607 | 4,587 |
 | `lzma` | `utfpack/lzma` | `D` (LZMA, base91) | 3,954 | 3,929 | 3,894 |
 | `lzma-base64` | `utfpack/lzma-base64` | `E` (LZMA, base64) | 3,650 | 3,625 | 3,590 |
-| `lzma-dense` | `utfpack/lzma-dense` | `F` (LZMA, dense) | 5,773 | 5,748 | 5,713 |
+| `lzma-dense` | `utfpack/lzma-dense` | `F` (LZMA, dense) | 7,131 | 7,106 | 7,071 |
 
 Sizes are bytes, minified. The `.js` and `.mjs` columns are the sizes of the files in `dist/cdn/` as a host serves them. The last column is a different measure: the size of an esbuild bundle (minified, ES module output, browser platform) of a module that holds only `import{unpack}from"<entry>";export{unpack};`, which is the size a bundler adds to your bundle when it imports the entry. It is the figure that applies when you bundle, not when a host serves the `.mjs` file. `--embed-decoder` counts the classic `.js` size with `--emit script` and `--emit html`, and the bundler size with `--emit module` and `--emit string`.
 

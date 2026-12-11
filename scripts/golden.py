@@ -7,6 +7,7 @@ deflate and without a frame.  Run with: python3 -I scripts/golden.py
 
 import json
 import random
+import re
 import sys
 from bisect import bisect_right
 from pathlib import Path
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "test" / "golden.json"
 
 SEED = 20261106
+DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
 
 ALPHABET = "".join(
     chr(cp) for cp in range(0x20, 0x7F) if cp not in (0x22, 0x3C, 0x5C, 0x60)
@@ -235,31 +237,38 @@ class Engine:
         return bytes(out)
 
 
+def dense_table():
+    """The ranges of the three classes, read from DENSE_TABLE in src/profiles.ts."""
+    source = (ROOT / "src" / "profiles.ts").read_text(encoding="utf-8")
+    block = re.search(r"DENSE_TABLE: readonly string\[\] = \[(.*?)\];", source, re.S)
+    if block is None:
+        raise SystemExit("error: DENSE_TABLE not found in src/profiles.ts")
+    classes = []
+    for text in json.loads("[" + block.group(1).strip().rstrip(",") + "]"):
+        ranges = []
+        end = 0
+        values = []
+        n = shift = 0
+        for ch in text:
+            d = DIGITS.index(ch)
+            if d >= 32:
+                n += (d - 32) << shift
+                shift += 5
+            else:
+                values.append(n + (d << shift))
+                n = shift = 0
+        for i in range(0, len(values), 2):
+            start = end + values[i]
+            ranges += [start, values[i + 1]]
+            end = start + values[i + 1]
+        classes.append(ranges)
+    return classes
+
+
 def build_dense_profile():
-    return Profile(
-        "dense",
-        [91, 1878, 61371],
-        [1, 2, 3],
-        [
-            [0x20, 2, 0x23, 25, 0x3D, 31, 0x5D, 3, 0x61, 30],
-            [0xA0, 13, 0xAE, 1362, 0x606, 22, 0x61D, 192, 0x6DE, 49, 0x710, 240],
-            [
-                0x800, 144,
-                0x892, 80,
-                0x8E3, 3883,
-                0x180F, 2044,
-                0x2010, 24,
-                0x202F, 49,
-                0x2065, 1,
-                0x2070, 46992,
-                0xE000, 7632,
-                0xFDF0, 271,
-                0xFF00, 249,
-                0xFFFC, 2,
-            ],
-        ],
-        1024,
-    )
+    ranges = dense_table()
+    counts = [sum(r[1::2]) for r in ranges]
+    return Profile("dense", counts, [1, 2, 3], ranges, 1024)
 
 
 def main():

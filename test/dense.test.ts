@@ -49,8 +49,8 @@ describe('dense profile (I-6)', () => {
     }
     expect(dense.classes.map((c) => [c.count, c.width])).toEqual([
       [91, 1],
-      [1878, 2],
-      [61371, 3],
+      [1142, 2],
+      [44334, 3],
     ]);
   });
 
@@ -112,8 +112,58 @@ describe('dense profile (I-6)', () => {
         }
       }
     }
-    expect(total).toBe(91 + 1878 + 61371);
+    expect(total).toBe(91 + 1142 + 44334);
     expect(found).toEqual([]);
+  });
+
+  test('U+FFFC, U+FFFD, whitespace other than U+0020 and default ignorables are in no class', () => {
+    const removed = [0xfffc, 0xfffd, 0xa0, 0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000,
+      0x34f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180b, 0x180f, 0x2065, 0x3164, 0xfe00, 0xfe0f,
+      0xffa0, 0xfff0, 0xfff8];
+    for (const cp of removed) {
+      for (const cls of dense.classes) {
+        expect(inClass(cls, cp), `U+${cp.toString(16).padStart(4, '0')}`).toBe(false);
+      }
+      expectCode(() => decodeBytes(dense, String.fromCodePoint(cp)), 'invalid-char');
+    }
+  });
+
+  test('no character is a mark, whitespace other than U+0020 or default ignorable', () => {
+    const bad = /[\p{M}\p{White_Space}\p{Default_Ignorable_Code_Point}]/u;
+    const found: string[] = [];
+    for (const cls of dense.classes) {
+      for (let i = 0; i < cls.ranges.length; i += 2) {
+        for (let k = 0; k < cls.ranges[i + 1]!; k++) {
+          const cp = cls.ranges[i]! + k;
+          if (cp !== 0x20 && bad.test(String.fromCharCode(cp))) found.push(`U+${cp.toString(16)}`);
+        }
+      }
+    }
+    expect(found).toEqual([]);
+  });
+
+  test('NFC, NFD, NFKC and NFKD leave every character and a mixed sequence as they are', () => {
+    const all: number[] = [];
+    for (const cls of dense.classes) {
+      for (let i = 0; i < cls.ranges.length; i += 2) {
+        for (let k = 0; k < cls.ranges[i + 1]!; k++) all.push(cls.ranges[i]! + k);
+      }
+    }
+    const forms = ['NFC', 'NFD', 'NFKC', 'NFKD'] as const;
+    const changed: string[] = [];
+    for (const cp of all) {
+      const ch = String.fromCharCode(cp);
+      for (const form of forms) if (ch.normalize(form) !== ch) changed.push(`U+${cp.toString(16)} ${form}`);
+    }
+    expect(changed).toEqual([]);
+    // every pair of neighbours in a pseudo-random walk over the whole alphabet
+    let seed = 1;
+    let text = '';
+    for (let n = 0; n < 200000; n++) {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      text += String.fromCharCode(all[seed % all.length]!);
+    }
+    for (const form of forms) expect(text.normalize(form) === text, form).toBe(true);
   });
 
   test('every character is as wide in UTF-8 as its class says', () => {
