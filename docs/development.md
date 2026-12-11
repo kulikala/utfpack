@@ -58,3 +58,15 @@ Then:
 - `node scripts/archive-compare.mjs` writes the comparison of every fixed codec and format and of `--embed-decoder --ascii` against the as-is module (utf8 charset and esbuild's default charset) to `datasets/archive-compare.md`; `node scripts/archive-browser-check.mjs` imports the generated modules into headless Chrome, checks every file and writes the decoding times to `datasets/archive-browser.md`. `npm run compare` runs `npm run build`, then `node scripts/archive-compare.mjs`, then `node scripts/archive-browser-check.mjs`; `npm run bench` runs the build and `archive-compare.mjs` only.
 
 The scripts are in the source tree and are not part of the npm package.
+
+## Publishing a release
+
+npm publishes utfpack from the `publish` workflow in `.github/workflows/publish.yml`, through npm's trusted publishing: the workflow proves to npm that it runs in this repository, so the repository holds no npm token, and npm records which commit the package was built from (provenance, shown on the package page). An owner of the npm package sets this up once in the package settings on npmjs.com: the trusted publisher names this repository and the workflow file `publish.yml`, and allows staging only. Staging uploads a version that npm holds back; npm publishes it only after an owner of the npm package approves it with two-factor authentication.
+
+1. Raise `version` in `package.json` and `package-lock.json` (for example with `npm version <new version> --no-git-tag-version`), commit, and push to `main`.
+2. Run the workflow on `main` with `dry-run` checked: on the repository's Actions tab, choose `publish`, then Run workflow with the branch `main` (the checkbox is checked by default), or run `gh workflow run publish.yml --ref main -f dry-run=true`. The run installs the dependencies, runs `npm test` (which builds the package), stops if npm has already published the version, and lists the package contents in the log of its Pack step. It fails on any branch other than `main`.
+3. Run it again with `dry-run` unchecked (`gh workflow run publish.yml --ref main -f dry-run=false`). Its Stage step runs `npm stage publish`.
+4. An owner of the npm package opens the staged packages page of their npmjs.com account settings, checks the staged version and approves it. npm then publishes it, with provenance.
+5. When `npm view utfpack version` shows the new version, tag the commit that raised the version `v<version>`, push the tag, and create the GitHub release, for example with `gh release create`. The workflow creates neither.
+
+A version that has been staged cannot be staged again, and the check in step 2 sees only published versions. If the staged version is wrong, an owner rejects it on the same page; then raise the version in step 1 again before the next run.

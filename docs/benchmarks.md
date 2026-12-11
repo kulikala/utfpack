@@ -2,11 +2,11 @@
 
 Measured with:
 
-- utfpack 0.1.0
+- utfpack 0.2.0
 - esbuild 0.28.2, which builds the as-is baseline and the bundles
-- Chrome 156.0.8078.80, headless
+- Chrome 158.0.8127.108, headless
 - Apple M3 Max
-- measured 2026-11
+- measured 2026-12
 
 The figures hold for these versions and this machine. `npx utfpack stats` measures your own files ([CLI reference](cli.md#stats)).
 
@@ -38,13 +38,13 @@ The default module holds only the string; the decoder is a separate file. Bytes,
 
 | Data | Choice | Default module | as-is | Difference |
 |---|---|---:|---:|---:|
-| Mixed text, 3.6 MB | lzma/dense | 1,053,916 | 3,629,470 | −71.0% |
-| Japanese text, 563 KB | lzma/dense | 157,498 | 564,964 | −72.1% |
-| Small text, 28 KB | lzma/dense | 11,941 | 28,142 | −57.6% |
-| Tiny text, 4.8 KB | deflate/dense | 2,796 | 4,926 | −43.2% |
-| Many small files, 335 KB | lzma/dense | 74,442 | 341,914 | −78.2% |
+| Mixed text, 3.6 MB | lzma/dense | 1,068,621 | 3,629,470 | −70.6% |
+| Japanese text, 563 KB | lzma/dense | 159,695 | 564,964 | −71.7% |
+| Small text, 28 KB | lzma/dense | 12,107 | 28,142 | −57.0% |
+| Tiny text, 4.8 KB | deflate/dense | 2,835 | 4,926 | −42.4% |
+| Many small files, 335 KB | lzma/dense | 75,480 | 341,914 | −77.9% |
 
-The default module is 43% to 78% smaller. The decoder adds 1.2 to 6.7 KB as a classic script, which the browser caches (6,650 B for the universal decoder, 5,773 B for `lzma-dense`). All decoder sizes are in [How it works](how-it-works.md#decoders) and [Loading the decoder](decoder.md#the-files).
+The default module is 42% to 78% smaller. The decoder adds 1.2 to 8.0 KB as a classic script, which the browser caches (8,008 B for the universal decoder, 7,131 B for `lzma-dense`). All decoder sizes are in [How it works](how-it-works.md#decoders) and [Loading the decoder](decoder.md#the-files).
 
 ### With the decoder bundled, ASCII only
 
@@ -64,8 +64,8 @@ esbuild's default charset escapes non-ASCII characters as `\uXXXX`, which makes 
 
 | Data | as-is | lzma/dense | lzma/base91 | deflate/dense | deflate/base91 |
 |---|---:|---:|---:|---:|---:|
-| Mixed text, 3.6 MB | 14 ms | 302 ms | 168 ms | not measured | not measured |
-| Japanese text, 563 KB | 3 ms | 49 ms | 26 ms | 32 ms | 6 ms |
+| Mixed text, 3.6 MB | 17 ms | 297 ms | 162 ms | 172 ms | 27 ms |
+| Japanese text, 563 KB | 2 ms | 48 ms | 26 ms | 33 ms | 6 ms |
 
 For the two sets in this table, `pack` chooses lzma/dense by default and lzma/base91 with `--ascii`.
 

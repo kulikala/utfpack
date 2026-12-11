@@ -1,0 +1,53 @@
+# Stages utfpack on npm through trusted publishing (OIDC), so that npm
+# records which commit of this repository built the package (provenance).
+# A maintainer then approves the staged version on npmjs.com with two-factor
+# authentication, and only then is it published.
+# Run it by hand from the Actions tab on main, after raising the version in
+# package.json.
+name: publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build, test and pack only, without staging
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Run this workflow on main, not $GITHUB_REF." >&2
+          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11.20.0
+      - run: npm ci
+      # The tests also run python3 and the installed Google Chrome, which
+      # the runner image provides.
+      - run: npm test
+      - name: Refuse a version npm already has
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "utfpack@$version" version >/dev/null 2>&1; then
+            echo "utfpack@$version is already on npm. Raise the version first." >&2
+            exit 1
+          fi
+      - name: Pack
+        run: npm pack --dry-run
+      - name: Stage
+        if: ${{ !inputs.dry-run }}
+        run: npm stage publish

@@ -188,7 +188,7 @@ Decoding runs in the browser. Deflate strings need `DecompressionStream('deflate
 - [Python packer](docs/python.md): the Python command line and API, and how it differs from the Node tool.
 - [How it works](docs/how-it-works.md): the container, marker, codecs, encodings and decoder sizes.
 - [Benchmarks](docs/benchmarks.md): measured sizes and decoding times, with the data sets and conditions.
-- [Development](docs/development.md): building, testing and reproducing the measurements.
+- [Development](docs/development.md): building, testing, reproducing the measurements and publishing a release.
 
 ## Agent skill
 
