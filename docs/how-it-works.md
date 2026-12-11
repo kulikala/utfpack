@@ -70,16 +70,16 @@ Encodings (the UTF-8 size of the text is the compressed size times the factor in
 
 ### The dense alphabet
 
-The dense alphabet is the set of characters a dense string is written in: 91 characters that take one byte in UTF-8, 1,142 that take two and 44,334 that take three, derived from the Unicode 17 character data by `scripts/dense-alphabet.py`. The alphabet is chosen so that a dense string survives the text processing it may meet between the packer and the page: Unicode normalization (NFC, NFD, NFKC or NFKD, steps that rewrite characters into equivalent forms, which some editors, form submissions and text pipelines apply), servers that reject text containing U+FFFD as a sign of damaged text, and tools that remove invisible characters. The alphabet therefore leaves out these characters:
+A dense string is written in the dense alphabet: 91 characters that take one byte in UTF-8 (printable ASCII except the four listed below), 1,142 that take two and 44,334 that take three. `scripts/dense-alphabet.py` derives it from the Unicode 17 character data. The alphabet is chosen so that a dense string survives the text processing it may meet between the packer and the page: Unicode normalization (NFC, NFD, NFKC or NFKD, which rewrite characters into equivalent forms and which some editors, form submissions and text pipelines apply), servers that reject text containing U+FFFD as damaged, and tools that remove invisible characters. It leaves out:
 
 - control characters, format characters (category Cf: text-direction controls, zero-width characters, the soft hyphen, U+FEFF), unassigned code points, surrogates and noncharacters, and the line and paragraph separators U+2028 and U+2029;
 - whitespace other than the ASCII space, and default ignorable characters, which renderers hide (variation selectors and Hangul fillers, for example);
 - combining marks, which attach to the character before them;
 - the object replacement character U+FFFC and the replacement character U+FFFD;
-- every character that normalization changes or merges with the character before it;
-- in the one-byte class, `"`, `<`, `\` and `` ` ``, so that a dense string fits in a double-quoted JS string or a template literal without escapes and cannot end an HTML `<script>` element early.
+- every character that normalization changes, and every character that normalization merges with the character before it;
+- among printable ASCII, `"`, `<`, `\` and `` ` ``, so that a dense string fits in a double-quoted JS string or a template literal without escapes and cannot end an HTML `<script>` element early.
 
-With these characters left out, normalization leaves a dense string unchanged. Trimming is the one common step the alphabet does not withstand: the alphabet contains the ASCII space, and a dense string can end with a space that is part of the data. The alphabet also contains right-to-left letters, which an editor displays in right-to-left order (Unicode bidirectional display) without changing the string, so the string is hard to edit by hand. Treat a dense module as generated text: do not edit or trim it.
+As a result, normalization leaves a dense string unchanged. The one common step the alphabet does not withstand is trimming: the alphabet keeps the ASCII space, so a dense string can end with a space that is part of the data. The alphabet also contains right-to-left letters, which an editor displays in right-to-left order without changing the string. Treat a dense module as generated text: do not edit or trim it.
 
 ## Choosing
 

@@ -173,7 +173,7 @@ Decoding runs in the browser. Deflate strings need `DecompressionStream('deflate
 
 - utfpack provides no encryption and no checksum. A damaged string can unpack to different content without an error.
 - A base91 string contains `'`, `&`, `$`, `{` and spaces, and can start or end with a space. Put it in a double-quoted JS string (as `pack` does), not in a single-quoted or template literal or an HTML attribute, and do not trim it.
-- A dense string contains spaces and right-to-left letters, but no control characters, format characters, combining marks or U+FFFD, and Unicode normalization leaves it unchanged. It can end with a space that is part of the data, and an editor shows its right-to-left letters in right-to-left order, which makes it hard to edit by hand. Treat a dense module as generated: do not edit or trim it.
+- A dense string contains no control characters, format characters, combining marks or U+FFFD, and Unicode normalization leaves it unchanged. It contains the ASCII space and right-to-left letters: it can end with a space that is part of the data, and editors display the letters in right-to-left order. Treat a file that holds a dense string as generated: do not edit or trim it.
 - A decoder loaded from a host needs network access to that host. `--embed-decoder` removes that condition.
 - File names and string contents must be well-formed Unicode, and names must be unique; `pack` stops with an error otherwise.
 - The Node packer's LZMA is written in JavaScript, so packing several MB can take tens of seconds, and `pack` prints nothing until it finishes.

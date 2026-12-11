@@ -15,7 +15,9 @@ npm test
 
 ## The dense alphabet
 
-The dense alphabet is the string `DENSE_TABLE` in `src/profiles.ts`, and the same string in `python/utfpack_pack.template.py`. `python3 -I scripts/dense-alphabet.py` derives it from the Unicode character data and prints it; [How it works](how-it-works.md#the-dense-alphabet) lists which characters it leaves out. The script stops unless Python's `unicodedata` follows Unicode 17.0.0, because another Unicode version gives another alphabet. A change to the alphabet is a change to the dense format: a decoder stops with an error on a dense string packed with another alphabet, so a page needs the decoder of the same utfpack version as the packer that wrote its data. After changing the table, run `python3 -I scripts/golden.py` to rewrite `test/golden.json`, and update the decoder sizes that `npm run size` prints.
+The dense alphabet is the string `DENSE_TABLE` in `src/profiles.ts`, repeated in `python/utfpack_pack.template.py`. `python3 -I scripts/dense-alphabet.py` derives it from the Unicode character data and prints it; [How it works](how-it-works.md#the-dense-alphabet) lists the characters it leaves out. The script stops unless Python's `unicodedata` follows Unicode 17.0.0, because another Unicode version gives another alphabet.
+
+A change to the alphabet changes the dense format: a decoder stops with an error on a dense string packed with another alphabet, so a page needs the decoder of the same utfpack version as the packer that wrote its data. After changing the table, run `python3 -I scripts/golden.py` to rewrite the fixed test vectors in `test/golden.json`. The decoders also change size, so copy the sizes that `npm run size` prints into `DECODER_BYTES` and `GLOBAL_DECODER_BYTES` in `src/pack.ts`, into the constants of the same names in `python/utfpack_pack.template.py`, and the size tables in [How it works](how-it-works.md#decoders) and [Loading the decoder](decoder.md#the-files).
 
 ## The tests
 
@@ -24,7 +26,7 @@ Run one test file with `npx vitest run test/<file>` (for example `npx vitest run
 | File | What it checks |
 |---|---|
 | `container.test.ts` | the container: mixed text and binary entries, names, copies, duplicate names |
-| `engine.test.ts`, `dense.test.ts` | the encoding engine and the dense alphabet (counts, ranges, no control or format characters, marks, whitespace other than the ASCII space or default ignorable characters, unchanged by NFC, NFD, NFKC and NFKD) |
+| `engine.test.ts`, `dense.test.ts` | the encoding engine; the dense alphabet: counts, ranges, no control or format characters, combining marks, default ignorable characters or whitespace other than the ASCII space, unchanged by NFC, NFD, NFKC and NFKD |
 | `safety.test.ts` | the base91 alphabet; every format inside JSON and JS literals, and unchanged by esbuild |
 | `golden.test.ts` | fixed vectors for base91 and dense (`golden.json`) |
 | `lzma.test.ts` | the LZMA decoder against fixtures from Python's `lzma`, known sizes and corrupt input |
@@ -61,12 +63,12 @@ The scripts are in the source tree and are not part of the npm package.
 
 ## Publishing a release
 
-npm publishes utfpack from the `publish` workflow in `.github/workflows/publish.yml`, through npm's trusted publishing: the workflow proves to npm that it runs in this repository, so the repository holds no npm token, and npm records which commit the package was built from (provenance, shown on the package page). An owner of the npm package sets this up once in the package settings on npmjs.com: the trusted publisher names this repository and the workflow file `publish.yml`, and allows staging only. Staging uploads a version that npm holds back; npm publishes it only after an owner of the npm package approves it with two-factor authentication.
+npm publishes utfpack from the `publish` workflow (`.github/workflows/publish.yml`) through npm's trusted publishing: the workflow proves to npm that it runs in this repository, so the repository holds no npm token, and npm records the commit the package was built from (provenance, shown on the package page). An owner of the npm package sets this up once in the package settings on npmjs.com: the trusted publisher names this repository and the workflow file `publish.yml`, and allows staging only: the workflow uploads (stages) a version, and npm holds it back until an owner approves it with two-factor authentication.
 
 1. Raise `version` in `package.json` and `package-lock.json` (for example with `npm version <new version> --no-git-tag-version`), commit, and push to `main`.
-2. Run the workflow on `main` with `dry-run` checked: on the repository's Actions tab, choose `publish`, then Run workflow with the branch `main` (the checkbox is checked by default), or run `gh workflow run publish.yml --ref main -f dry-run=true`. The run installs the dependencies, runs `npm test` (which builds the package), stops if npm has already published the version, and lists the package contents in the log of its Pack step. It fails on any branch other than `main`.
+2. Run the workflow on `main` with `dry-run` checked, which is the default: on the repository's Actions tab, choose `publish`, then Run workflow, or run `gh workflow run publish.yml --ref main -f dry-run=true`. The run installs the dependencies, runs `npm test` (which builds the package), stops if npm has already published the version, and lists the package contents in the log of its Pack step. A dry run uploads nothing. The workflow fails on any branch other than `main`.
 3. Run it again with `dry-run` unchecked (`gh workflow run publish.yml --ref main -f dry-run=false`). Its Stage step runs `npm stage publish`.
-4. An owner of the npm package opens the staged packages page of their npmjs.com account settings, checks the staged version and approves it. npm then publishes it, with provenance.
-5. When `npm view utfpack version` shows the new version, tag the commit that raised the version `v<version>`, push the tag, and create the GitHub release, for example with `gh release create`. The workflow creates neither.
+4. An owner opens the staged packages page of their npmjs.com account settings, checks the staged version and approves it. npm then publishes that version with provenance.
+5. When `npm view utfpack version` shows the new version, tag the commit that raised the version `v<version>`, push the tag, and create the GitHub release, for example with `gh release create`. The workflow does not create the tag or the release.
 
-A version that has been staged cannot be staged again, and the check in step 2 sees only published versions. If the staged version is wrong, an owner rejects it on the same page; then raise the version in step 1 again before the next run.
+A staged version cannot be staged again, and the check in step 2 sees only published versions. If the staged version is wrong, an owner rejects it on the same page; then raise the version again (step 1) before the next run.
