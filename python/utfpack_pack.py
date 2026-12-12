@@ -101,7 +101,7 @@ GLOBAL_DECODER_BYTES = {
 }
 
 # The package version (package.json).
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 # Global-version decoders (the files in dist/global), keyed by entry name.
 _DECODERS = {

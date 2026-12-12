@@ -1,6 +1,6 @@
 {
   "name": "utfpack",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Compress local data files into one compact, JavaScript-safe text string and decode them in the browser.",
   "license": "MIT",
   "author": "Kaz Namba",
